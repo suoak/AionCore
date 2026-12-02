@@ -163,7 +163,7 @@ impl OfficecliWatchManager {
             {
                 Ok(process) => {
                     let spawned = Instant::now();
-                    let ready = self.poll_port_ready(port, resolved).await;
+                    let ready = self.poll_port_ready(port, resolved, process.as_ref()).await;
                     log_watch_startup_stage("port_ready", spawned, ready.is_ok());
                     log_watch_startup_stage("start_attempt", attempt_started, ready.is_ok());
                     ready?;
@@ -218,12 +218,30 @@ impl OfficecliWatchManager {
         }
     }
 
-    async fn poll_port_ready(&self, port: u16, file_path: &str) -> Result<(), OfficeError> {
+    async fn poll_port_ready(
+        &self,
+        port: u16,
+        file_path: &str,
+        process: &dyn ProcessHandle,
+    ) -> Result<(), OfficeError> {
+        let worker_exited = || OfficeError::StartFailed("OfficeCLI exited before preview became ready".into());
         for _ in 0..POLL_MAX_ATTEMPTS {
+            // A successful spawn doesn't mean watch stayed alive. Don't
+            // keep waiting on a child that can no longer make the port ready.
+            if !process.is_alive() {
+                return Err(worker_exited());
+            }
             if is_port_listening(port).await {
-                return Ok(());
+                return if process.is_alive() {
+                    Ok(())
+                } else {
+                    Err(worker_exited())
+                };
             }
             tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+        }
+        if !process.is_alive() {
+            return Err(worker_exited());
         }
         Err(OfficeError::PortTimeout(file_path.to_owned()))
     }
@@ -708,6 +726,7 @@ mod tests {
         bundled_unavailable: AtomicBool,
         fail_with_address_in_use_once: AtomicBool,
         start_listener: AtomicBool,
+        exit_before_listen: AtomicBool,
     }
 
     impl MockSpawner {
@@ -721,6 +740,7 @@ mod tests {
                 bundled_unavailable: AtomicBool::new(false),
                 fail_with_address_in_use_once: AtomicBool::new(false),
                 start_listener: AtomicBool::new(true),
+                exit_before_listen: AtomicBool::new(false),
             }
         }
     }
@@ -757,7 +777,11 @@ mod tests {
                 std::mem::forget(listener);
             }
 
-            Ok(Box::new(MockProcessHandle::new()))
+            let process = MockProcessHandle::new();
+            if self.exit_before_listen.load(Ordering::SeqCst) {
+                process.alive.store(false, Ordering::SeqCst);
+            }
+            Ok(Box::new(process))
         }
 
         async fn install_officecli(&self) -> Result<(), OfficeError> {
@@ -1172,6 +1196,38 @@ mod tests {
         assert_eq!(last.data["state"], "error");
     }
 
+    #[tokio::test]
+    async fn exited_worker_fails_before_port_timeout_without_installing() {
+        let spawner = Arc::new(MockSpawner::new());
+        spawner.start_listener.store(false, Ordering::SeqCst);
+        spawner.exit_before_listen.store(true, Ordering::SeqCst);
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preview.docx");
+        std::fs::write(&file, b"preview").unwrap();
+        let path = file.to_str().unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(1), mgr.start(path, DocType::Word))
+            .await
+            .expect("exited worker must not wait for the readiness timeout");
+        assert!(matches!(result, Err(OfficeError::StartFailed(ref message))
+            if message == "OfficeCLI exited before preview became ready"));
+        assert_eq!(mgr.active_session_count(), 0);
+        assert_eq!(spawner.install_count.load(Ordering::SeqCst), 0);
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
+        let events = broadcaster.events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data["state"], "starting");
+        assert_eq!(events[1].data["state"], "error");
+        assert!(
+            events[1]
+                .data
+                .to_string()
+                .contains("OfficeCLI exited before preview became ready")
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn port_timeout_on_no_listener() {
         let spawner = Arc::new(MockSpawner::new());
@@ -1185,7 +1241,8 @@ mod tests {
 
         let resolved = resolve_path(file.to_str().unwrap()).unwrap();
         let port = allocate_port().unwrap();
-        let result = mgr.poll_port_ready(port, &resolved).await;
+        let process = MockProcessHandle::new();
+        let result = mgr.poll_port_ready(port, &resolved, &process).await;
         assert!(matches!(result, Err(OfficeError::PortTimeout(_))));
     }
 
