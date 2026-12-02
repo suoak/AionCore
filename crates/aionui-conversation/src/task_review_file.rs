@@ -100,21 +100,26 @@ const MAX_PREVIEW_CHARS: usize = 12_000;
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const STRICT_WORD: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 
-pub(crate) fn preview_docx(root: &Path, path: &str, expected_hash: &str, expected_size: u64) -> TaskReviewFilePreview {
-    if !Path::new(path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
-    {
+pub(crate) fn preview_office(
+    root: &Path,
+    path: &str,
+    expected_hash: &str,
+    expected_size: u64,
+) -> TaskReviewFilePreview {
+    let extension = Path::new(path).extension().and_then(|s| s.to_str()).unwrap_or_default();
+    let sheet = extension.eq_ignore_ascii_case("xlsx");
+    if !sheet && !extension.eq_ignore_ascii_case("docx") {
         return TaskReviewFilePreview::UnsupportedFormat;
     }
-    // Keep the exact byte stream fed to the hash. Never reopen the workspace
-    // path or pass it to a viewer after the comparison.
+    // The hash and the parser both use this exact read; neither opens the path again.
     let mut bytes = Vec::new();
     match read_fingerprint(root, path, MAX_PREVIEW_PACKAGE_BYTES, &mut bytes) {
         Ok((hash, size)) if hash == expected_hash && size == expected_size => {}
         Ok(_) => return TaskReviewFilePreview::Differs,
         Err(_) => return TaskReviewFilePreview::Unavailable,
+    }
+    if sheet {
+        return crate::task_review_xlsx::preview(&bytes).unwrap_or(TaskReviewFilePreview::Unavailable);
     }
     match extract_word_body(&bytes) {
         Some((text, truncated)) => TaskReviewFilePreview::Ready { text, truncated },
@@ -122,26 +127,31 @@ pub(crate) fn preview_docx(root: &Path, path: &str, expected_hash: &str, expecte
     }
 }
 
-fn extract_word_body(bytes: &[u8]) -> Option<(String, bool)> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-    if archive.len() > 2048 {
-        return None;
-    }
-    let body = archive.by_name("word/document.xml").ok()?;
-    if body.size() > MAX_BODY_XML
+pub(crate) type PreviewArchive<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
+
+pub(crate) fn open_preview_archive(bytes: &[u8]) -> Option<PreviewArchive<'_>> {
+    let archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    (archive.len() <= 2048).then_some(archive)
+}
+
+pub(crate) fn read_preview_xml(archive: &mut PreviewArchive<'_>, name: &str, limit: u64) -> Option<String> {
+    let part = archive.by_name(name).ok()?;
+    if part.size() > limit
         || !matches!(
-            body.compression(),
+            part.compression(),
             zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
         )
     {
         return None;
     }
     let mut xml = String::new();
-    body.take(MAX_BODY_XML + 1).read_to_string(&mut xml).ok()?;
-    if xml.len() as u64 > MAX_BODY_XML {
-        return None;
-    }
-    word_excerpt(&xml)
+    part.take(limit + 1).read_to_string(&mut xml).ok()?;
+    (xml.len() as u64 <= limit).then_some(xml)
+}
+
+fn extract_word_body(bytes: &[u8]) -> Option<(String, bool)> {
+    let mut archive = open_preview_archive(bytes)?;
+    word_excerpt(&read_preview_xml(&mut archive, "word/document.xml", MAX_BODY_XML)?)
 }
 
 fn word_excerpt(xml: &str) -> Option<(String, bool)> {
@@ -255,7 +265,7 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         let (hash, size) = fingerprint(&root, "review.docx").unwrap();
         assert_eq!(
-            preview_docx(&root, "review.docx", &hash, size),
+            preview_office(&root, "review.docx", &hash, size),
             TaskReviewFilePreview::Ready {
                 text: "<b>甲 & 乙\tvalue\nlast".into(),
                 truncated: false
@@ -264,16 +274,16 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::write(&path, docx_package(&xml.replace("last", "replacement"))).unwrap();
         assert_eq!(
-            preview_docx(&root, "review.docx", &hash, size),
+            preview_office(&root, "review.docx", &hash, size),
             TaskReviewFilePreview::Differs
         );
         assert_eq!(
-            preview_docx(&root, "review.xlsx", &hash, size),
+            preview_office(&root, "review.csv", &hash, size),
             TaskReviewFilePreview::UnsupportedFormat
         );
         fs::remove_file(&path).unwrap();
         assert_eq!(
-            preview_docx(&root, "review.docx", &hash, size),
+            preview_office(&root, "review.docx", &hash, size),
             TaskReviewFilePreview::Unavailable
         );
     }

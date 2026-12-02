@@ -616,7 +616,15 @@ pub struct TaskReviewFileCheck {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TaskReviewFilePreview {
-    Ready { text: String, truncated: bool },
+    Ready {
+        text: String,
+        truncated: bool,
+    },
+    Table {
+        sheet: String,
+        rows: Vec<Vec<String>>,
+        truncated: bool,
+    },
     Differs,
     Unavailable,
     UnsupportedFormat,
@@ -647,6 +655,8 @@ pub struct TaskReviewResponse {
     pub review_file_check_supported: bool,
     #[serde(default)]
     pub review_docx_preview_supported: bool,
+    #[serde(default)]
+    pub review_xlsx_preview_supported: bool,
     pub context_snapshots: Vec<ContextSnapshot>,
     pub summary: TaskReviewSummary,
 }
