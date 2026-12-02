@@ -662,6 +662,65 @@ async fn after_returns_newer_rows_with_same_timestamp_tie_breaker() {
 }
 
 #[tokio::test]
+async fn before_and_anchor_keep_timestamp_ties_and_skip_non_timeline_rows() {
+    let (repo, _db) = setup().await;
+    let conv = make_conversation("cursor-tie-visibility");
+    repo.create(&conv).await.unwrap();
+
+    for id in ["msg-a", "msg-b", "msg-c", "msg-d", "msg-e"] {
+        let mut msg = make_message(&conv.id, id);
+        msg.id = id.to_string();
+        msg.created_at = 1000;
+        if id == "msg-c" {
+            msg.r#type = "cron_trigger".to_string();
+        }
+        repo.insert_message(&conv.user_id, &msg).await.unwrap();
+    }
+    let before = repo
+        .list_messages_page(
+            &conv.user_id,
+            &conv.id,
+            &MessagePageParams {
+                limit: 2,
+                direction: MessagePageDirection::Before {
+                    cursor: MessagePageCursor {
+                        created_at: 1000,
+                        id: "msg-d".to_string(),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        before.items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["msg-a", "msg-b"]
+    );
+    assert!(!before.has_more_before);
+    assert!(before.has_more_after);
+
+    let anchor = repo
+        .list_messages_page(
+            &conv.user_id,
+            &conv.id,
+            &MessagePageParams {
+                limit: 3,
+                direction: MessagePageDirection::Anchor {
+                    message_id: "msg-d".to_string(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        anchor.items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["msg-b", "msg-d", "msg-e"]
+    );
+    assert!(anchor.has_more_before);
+    assert!(!anchor.has_more_after);
+}
+
+#[tokio::test]
 async fn created_at_id_ordering_is_scoped_per_conversation() {
     let (repo, _db) = setup().await;
     let conv_a = make_conversation("seq-a");
