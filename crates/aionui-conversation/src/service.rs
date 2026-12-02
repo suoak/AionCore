@@ -2070,6 +2070,147 @@ impl ConversationService {
         )
     }
 
+    /// Capture the digest of a reviewer-selected file inside this run's bound project workspace.
+    /// This is an explicit record of the file at capture time, not a retained Office document.
+    #[cfg(unix)]
+    pub async fn record_task_review_file(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        run_id: &str,
+        request: aionui_api_types::RecordTaskReviewFileRequest,
+    ) -> Result<TaskEvidenceResponse, ConversationError> {
+        let repo = self.task_session_repo()?;
+        let task = repo
+            .get(user_id, task_id)
+            .await?
+            .ok_or_else(|| ConversationError::not_found_reason("Task session not found"))?;
+        let run = repo
+            .get_run(user_id, task_id, run_id)
+            .await?
+            .ok_or_else(|| ConversationError::not_found_reason("Task run not found"))?;
+        if run.run_kind != "execution" || run.status != "completed" {
+            return Err(ConversationError::bad_request(
+                "Review file requires a completed execution run",
+            ));
+        }
+        let project_id = task
+            .project_id
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+        let related = self
+            .conversation_repo
+            .get(user_id, &run.conversation_id)
+            .await?
+            .filter(|row| row.project_id.as_deref() == Some(project_id.as_str()))
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+        let folder_id = related
+            .folder_id
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+
+        let ChatFileRef::Project { pe_id, relative_path } = request.file else {
+            return Err(ConversationError::bad_request(
+                "Review file must use a project file reference",
+            ));
+        };
+        if pe_id.len() > 128
+            || !crate::task_review_file::is_office_relative_path(&relative_path)
+            || crate::trace_redaction::redact_and_bound(&relative_path) != relative_path
+        {
+            return Err(ConversationError::bad_request(
+                "Review file must be a canonical relative DOCX or XLSX path",
+            ));
+        }
+        let project = self
+            .project_service
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| ConversationError::internal("Project service is not configured"))?;
+        let forbidden = || ConversationError::Forbidden {
+            reason: "Review file is not in this run's workspace".to_owned(),
+        };
+        let resolved = project
+            .resolve_reference(
+                user_id,
+                aionui_project::ReferenceInput {
+                    pe_id: pe_id.clone(),
+                    relative_path: relative_path.clone(),
+                    op: aionui_project::FileOp::Read,
+                },
+            )
+            .await
+            .map_err(|_| forbidden())?;
+        if resolved.project_id != project_id
+            || resolved.folder_id != folder_id
+            || resolved.relative_path != relative_path
+        {
+            return Err(forbidden());
+        }
+        project
+            .validate_workspace_match(user_id, &project_id, &folder_id)
+            .await
+            .map_err(|_| forbidden())?;
+        let root = aionui_project::canonical::uri_to_path(&resolved.root_resource_uri).map_err(|_| forbidden())?;
+
+        let capture_path = relative_path.clone();
+        let digest = tokio::task::spawn_blocking(move || crate::task_review_file::fingerprint(&root, &capture_path))
+            .await
+            .map_err(|_| ConversationError::internal("Review file capture task failed"))?
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => ConversationError::not_found_reason("Review file not found"),
+                _ => ConversationError::bad_request(
+                    "Review file is unsafe, unavailable, changed during capture, or exceeds 32 MiB",
+                ),
+            })?;
+        let detail = aionui_api_types::TaskReviewFileVersion {
+            schema_version: 1,
+            project_id,
+            folder_id,
+            file: ChatFileRef::Project {
+                pe_id: pe_id.clone(),
+                relative_path,
+            },
+            sha256: digest.0,
+            size_bytes: digest.1,
+        };
+        let metadata = serde_json::to_string(&detail)
+            .map_err(|_| ConversationError::internal("Could not encode review file metadata"))?;
+        let row = repo
+            .create_evidence(&aionui_db::CreateTaskEvidenceParams {
+                user_id,
+                task_session_id: task_id,
+                run_id,
+                trace_event_id: None,
+                criterion_id: None,
+                kind: "review_file_version",
+                summary: "Reviewer recorded an Office file version",
+                reference: None,
+                metadata: &metadata,
+                review_workspace: Some(aionui_db::ReviewFileWorkspace {
+                    project_id: &detail.project_id,
+                    folder_id: &detail.folder_id,
+                    pe_id: &pe_id,
+                    root_uri: &resolved.root_resource_uri,
+                }),
+                created_at: now_ms(),
+            })
+            .await?;
+        task_evidence_response(row)
+    }
+
+    #[cfg(not(unix))]
+    pub async fn record_task_review_file(
+        &self,
+        _user_id: &str,
+        _task_id: &str,
+        _run_id: &str,
+        _request: aionui_api_types::RecordTaskReviewFileRequest,
+    ) -> Result<TaskEvidenceResponse, ConversationError> {
+        Err(ConversationError::CapabilityUnsupported {
+            capability: "task_review_file_capture".into(),
+        })
+    }
+
     pub async fn get_task_run_review(
         &self,
         user_id: &str,

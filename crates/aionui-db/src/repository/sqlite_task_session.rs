@@ -1217,12 +1217,27 @@ impl ITaskSessionRepository for SqliteTaskSessionRepository {
 
     async fn create_evidence(&self, params: &CreateTaskEvidenceParams<'_>) -> Result<TaskEvidenceRow, DbError> {
         let id = aionui_common::generate_prefixed_id("evidence");
+        let workspace = params.review_workspace.as_ref();
+        if (params.kind == "review_file_version") != workspace.is_some() {
+            return Err(DbError::Init("Invalid review file evidence binding".into()));
+        }
         let result = sqlx::query(
             "INSERT INTO task_evidence \
              (id, task_session_id, run_id, trace_event_id, criterion_id, kind, summary, reference, metadata, created_at) \
              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (\
                  SELECT 1 FROM task_sessions task JOIN task_runs run ON run.task_session_id = task.id \
-                 WHERE task.user_id = ? AND task.id = ? AND run.id = ?\
+                 WHERE task.user_id = ? AND task.id = ? AND run.id = ? \
+                 AND (? = 0 OR (run.run_kind = 'execution' AND run.status = 'completed' \
+                     AND task.project_id = ? AND EXISTS ( \
+                         SELECT 1 FROM conversations c \
+                         JOIN project_explorer pe ON pe.project_id = c.project_id AND pe.folder_id = c.folder_id \
+                         JOIN folders f ON f.folder_id = pe.folder_id \
+                         WHERE c.id = run.conversation_id AND c.user_id = task.user_id \
+                           AND c.project_id = task.project_id AND c.folder_id = ? \
+                           AND pe.pe_id = ? AND pe.owner_user_id = task.user_id AND pe.role = 'workspace' \
+                           AND f.resource_uri = ? \
+                     ) \
+                 )) \
              )",
         )
         .bind(&id)
@@ -1238,6 +1253,11 @@ impl ITaskSessionRepository for SqliteTaskSessionRepository {
         .bind(params.user_id)
         .bind(params.task_session_id)
         .bind(params.run_id)
+        .bind(workspace.is_some())
+        .bind(workspace.map(|w| w.project_id))
+        .bind(workspace.map(|w| w.folder_id))
+        .bind(workspace.map(|w| w.pe_id))
+        .bind(workspace.map(|w| w.root_uri))
         .execute(&self.pool)
         .await?;
         if result.rows_affected() != 1 {

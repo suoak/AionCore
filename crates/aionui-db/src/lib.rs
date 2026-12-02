@@ -95,7 +95,7 @@ pub use repository::task_session::{
     AppendTaskTraceEventParams, CreateContextSnapshotParams, CreatePlanningTaskRunParams, CreateRetryTaskRunParams,
     CreateTaskArtifactParams, CreateTaskCheckpointParams, CreateTaskEvidenceParams, CreateTaskRunParams,
     CreateTaskSessionParams, FinishTaskRunParams, LinkContextSnapshotArtifactParams, ResolveTaskApprovalParams,
-    UpdateAcceptanceCriterionParams, UpdateTaskSessionParams,
+    ReviewFileWorkspace, UpdateAcceptanceCriterionParams, UpdateTaskSessionParams,
 };
 pub use repository::team::{UpdateTaskParams, UpdateTeamParams};
 pub use repository::user_device::{CreateUserDeviceParams, IUserDeviceRepository};

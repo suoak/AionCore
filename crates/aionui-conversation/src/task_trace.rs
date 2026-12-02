@@ -118,6 +118,7 @@ impl TaskTraceContext {
                 summary,
                 reference,
                 metadata: &metadata,
+                review_workspace: None,
                 created_at: now_ms(),
             })
             .await?;
