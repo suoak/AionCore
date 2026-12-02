@@ -2339,7 +2339,7 @@ impl ConversationService {
         evidence_id: &str,
     ) -> Result<aionui_api_types::TaskReviewFilePreview, ConversationError> {
         self.with_review_file(user_id, task_id, run_id, evidence_id, |root, path, record| {
-            crate::task_review_file::preview_docx(root, path, &record.sha256, record.size_bytes)
+            crate::task_review_file::preview_office(root, path, &record.sha256, record.size_bytes)
         })
         .await
     }
@@ -2353,7 +2353,7 @@ impl ConversationService {
         _evidence_id: &str,
     ) -> Result<aionui_api_types::TaskReviewFilePreview, ConversationError> {
         Err(ConversationError::CapabilityUnsupported {
-            capability: "task_review_docx_preview".into(),
+            capability: "task_review_office_preview".into(),
         })
     }
 
@@ -2470,6 +2470,7 @@ impl ConversationService {
             evidence,
             review_file_check_supported: cfg!(unix),
             review_docx_preview_supported: cfg!(unix),
+            review_xlsx_preview_supported: cfg!(unix),
             context_snapshots,
             summary: TaskReviewSummary {
                 status,
