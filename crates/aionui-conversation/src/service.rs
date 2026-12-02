@@ -2241,16 +2241,16 @@ impl ConversationService {
         })
     }
 
-    /// Compare the current workspace bytes with a saved observation, without writing evidence.
     #[cfg(unix)]
-    pub async fn check_task_review_file(
+    async fn with_review_file<T: Send + 'static>(
         &self,
         user_id: &str,
         task_id: &str,
         run_id: &str,
         evidence_id: &str,
-    ) -> Result<aionui_api_types::TaskReviewFileCheck, ConversationError> {
-        use aionui_api_types::{TaskReviewFileCheck, TaskReviewFileCheckStatus, TaskReviewFileVersion};
+        operation: impl FnOnce(&Path, &str, &aionui_api_types::TaskReviewFileVersion) -> T + Send + 'static,
+    ) -> Result<T, ConversationError> {
+        use aionui_api_types::TaskReviewFileVersion;
         let repo = self.task_session_repo()?;
         let row = repo
             .get_review_file_evidence(user_id, task_id, run_id, evidence_id)
@@ -2279,37 +2279,82 @@ impl ConversationService {
         let root =
             aionui_project::canonical::uri_to_path(&resolved.root_resource_uri).map_err(|_| workspace_changed())?;
         let path = resolved.relative_path;
-        // Limit disk reads even if several reviewers click at once. The permit
-        // stays in the blocking job if a client disconnects while it runs.
-        static ACTIVE_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-        let permit = ACTIVE_CHECKS
+        let file = record.file.clone();
+        // Checks and previews share a disk/CPU limit. A disconnected client
+        // does not release the permit before the blocking job actually exits.
+        static ACTIVE_FILE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let permit = ACTIVE_FILE_READS
             .try_acquire()
             .map_err(|_| ConversationError::RateLimited)?;
-        let actual = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            crate::task_review_file::fingerprint(&root, &path)
+            operation(&root, &path, &record)
         })
         .await
-        .map_err(|_| ConversationError::internal("Review file check task failed"))?;
+        .map_err(|_| ConversationError::internal("Review file read task failed"))?;
 
         // Do not return a result if the task or workspace changed during the blocking read.
         let current = self
-            .resolve_task_review_workspace(user_id, task_id, run_id, &record.file)
+            .resolve_task_review_workspace(user_id, task_id, run_id, &file)
             .await?;
-        if current.project_id != record.project_id
-            || current.folder_id != record.folder_id
+        if current.project_id != resolved.project_id
+            || current.folder_id != resolved.folder_id
             || current.root_resource_uri != resolved.root_resource_uri
         {
             return Err(workspace_changed());
         }
-        let status = match actual {
-            Ok((sha256, size)) if sha256 == record.sha256 && size == record.size_bytes => {
-                TaskReviewFileCheckStatus::Matches
-            }
-            Ok(_) => TaskReviewFileCheckStatus::Differs,
-            Err(_) => TaskReviewFileCheckStatus::Unavailable,
-        };
-        Ok(TaskReviewFileCheck { status })
+        Ok(result)
+    }
+
+    /// Compare the current workspace bytes with a saved observation, without writing evidence.
+    #[cfg(unix)]
+    pub async fn check_task_review_file(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        run_id: &str,
+        evidence_id: &str,
+    ) -> Result<aionui_api_types::TaskReviewFileCheck, ConversationError> {
+        use aionui_api_types::{TaskReviewFileCheck, TaskReviewFileCheckStatus};
+        self.with_review_file(user_id, task_id, run_id, evidence_id, |root, path, record| {
+            let status = match crate::task_review_file::fingerprint(root, path) {
+                Ok((sha256, size)) if sha256 == record.sha256 && size == record.size_bytes => {
+                    TaskReviewFileCheckStatus::Matches
+                }
+                Ok(_) => TaskReviewFileCheckStatus::Differs,
+                Err(_) => TaskReviewFileCheckStatus::Unavailable,
+            };
+            TaskReviewFileCheck { status }
+        })
+        .await
+    }
+
+    /// Parse only the exact bytes whose digest matches the saved review record.
+    #[cfg(unix)]
+    pub async fn preview_task_review_file(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        run_id: &str,
+        evidence_id: &str,
+    ) -> Result<aionui_api_types::TaskReviewFilePreview, ConversationError> {
+        self.with_review_file(user_id, task_id, run_id, evidence_id, |root, path, record| {
+            crate::task_review_file::preview_docx(root, path, &record.sha256, record.size_bytes)
+        })
+        .await
+    }
+
+    #[cfg(not(unix))]
+    pub async fn preview_task_review_file(
+        &self,
+        _user_id: &str,
+        _task_id: &str,
+        _run_id: &str,
+        _evidence_id: &str,
+    ) -> Result<aionui_api_types::TaskReviewFilePreview, ConversationError> {
+        Err(ConversationError::CapabilityUnsupported {
+            capability: "task_review_docx_preview".into(),
+        })
     }
 
     #[cfg(not(unix))]
@@ -2424,6 +2469,7 @@ impl ConversationService {
             checkpoints,
             evidence,
             review_file_check_supported: cfg!(unix),
+            review_docx_preview_supported: cfg!(unix),
             context_snapshots,
             summary: TaskReviewSummary {
                 status,
