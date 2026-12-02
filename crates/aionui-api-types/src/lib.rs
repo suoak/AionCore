@@ -331,10 +331,10 @@ pub use task_session::{
     StartAutomaticPlanningRequest, SubmitTaskArtifactRequest, SubmitTaskArtifactResponse,
     TASK_RETRY_MAX_ATTEMPTS_LIMIT, TASK_RUN_TIMEOUT_MAX_MS, TASK_RUN_TIMEOUT_MIN_MS, TaskApprovalDecision,
     TaskApprovalResponse, TaskApprovalStatus, TaskArtifactKind, TaskArtifactResponse, TaskArtifactStatus,
-    TaskCheckpointResponse, TaskEvidenceResponse, TaskReviewFileVersion, TaskReviewResponse, TaskReviewSummary,
-    TaskRunReplayQuery, TaskRunReplayResponse, TaskRunResponse, TaskRunStatus, TaskSessionMode, TaskSessionResponse,
-    TaskSessionStatus, TaskTraceEventResponse, ToolCapability, UpdateTaskRetryPolicyRequest, UpdateTaskSessionRequest,
-    VerifyAcceptanceCriterionRequest,
+    TaskCheckpointResponse, TaskEvidenceResponse, TaskReviewFileCheck, TaskReviewFileCheckStatus,
+    TaskReviewFileVersion, TaskReviewResponse, TaskReviewSummary, TaskRunReplayQuery, TaskRunReplayResponse,
+    TaskRunResponse, TaskRunStatus, TaskSessionMode, TaskSessionResponse, TaskSessionStatus, TaskTraceEventResponse,
+    ToolCapability, UpdateTaskRetryPolicyRequest, UpdateTaskSessionRequest, VerifyAcceptanceCriterionRequest,
 };
 pub use team::{
     AddAgentRequest, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest, InterruptTeamAgentRequest,

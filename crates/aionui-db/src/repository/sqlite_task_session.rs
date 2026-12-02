@@ -1271,6 +1271,28 @@ impl ITaskSessionRepository for SqliteTaskSessionRepository {
         )
     }
 
+    async fn get_review_file_evidence(
+        &self,
+        user_id: &str,
+        task_session_id: &str,
+        run_id: &str,
+        evidence_id: &str,
+    ) -> Result<Option<TaskEvidenceRow>, DbError> {
+        Ok(sqlx::query_as::<_, TaskEvidenceRow>(
+            "SELECT evidence.* FROM task_evidence evidence \
+             JOIN task_sessions task ON task.id = evidence.task_session_id \
+             JOIN task_runs run ON run.id = evidence.run_id AND run.task_session_id = task.id \
+             WHERE task.user_id = ? AND task.id = ? AND run.id = ? AND evidence.id = ? \
+               AND evidence.kind = 'review_file_version' AND run.run_kind = 'execution' AND run.status = 'completed'",
+        )
+        .bind(user_id)
+        .bind(task_session_id)
+        .bind(run_id)
+        .bind(evidence_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn list_evidence(
         &self,
         user_id: &str,
