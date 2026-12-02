@@ -653,6 +653,9 @@ pub struct TaskReviewResponse {
     pub evidence: Vec<TaskEvidenceResponse>,
     #[serde(default)]
     pub review_file_check_supported: bool,
+    /// Authoritative workspace entry for explicit file registration, when available for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_file_capture_workspace_pe_id: Option<String>,
     #[serde(default)]
     pub review_docx_preview_supported: bool,
     #[serde(default)]

@@ -2071,6 +2071,59 @@ impl ConversationService {
     }
 
     #[cfg(unix)]
+    async fn task_review_workspace_binding(
+        &self,
+        user_id: &str,
+        task: &TaskSessionRow,
+        run: &TaskRunRow,
+    ) -> Result<(String, String, Arc<ProjectService>), ConversationError> {
+        if run.run_kind != "execution" || run.status != "completed" {
+            return Err(ConversationError::bad_request(
+                "Review file requires a completed execution run",
+            ));
+        }
+        let project_id = task
+            .project_id
+            .clone()
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+        let related = self
+            .conversation_repo
+            .get(user_id, &run.conversation_id)
+            .await?
+            .filter(|row| row.project_id.as_deref() == Some(project_id.as_str()))
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+        let folder_id = related
+            .folder_id
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+
+        let project = self
+            .project_service
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| ConversationError::internal("Project service is not configured"))?;
+        Ok((project_id, folder_id, project))
+    }
+
+    #[cfg(unix)]
+    async fn task_review_capture_workspace_pe_id(
+        &self,
+        user_id: &str,
+        task: &TaskSessionRow,
+        run: &TaskRunRow,
+    ) -> Option<String> {
+        let (project_id, folder_id, project) = self.task_review_workspace_binding(user_id, task, run).await.ok()?;
+        let detail = project.get_project(user_id, &project_id).await.ok()?;
+        let workspace_id = detail.explorer.workspace_pe_id;
+        detail
+            .explorer
+            .entries
+            .into_iter()
+            .find(|entry| entry.pe_id == workspace_id && entry.folder_id == folder_id && entry.role == "workspace")
+            .map(|entry| entry.pe_id)
+    }
+
+    #[cfg(unix)]
     async fn resolve_task_review_workspace(
         &self,
         user_id: &str,
@@ -2087,24 +2140,7 @@ impl ConversationService {
             .get_run(user_id, task_id, run_id)
             .await?
             .ok_or_else(|| ConversationError::not_found_reason("Task run not found"))?;
-        if run.run_kind != "execution" || run.status != "completed" {
-            return Err(ConversationError::bad_request(
-                "Review file requires a completed execution run",
-            ));
-        }
-        let project_id = task
-            .project_id
-            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
-        let related = self
-            .conversation_repo
-            .get(user_id, &run.conversation_id)
-            .await?
-            .filter(|row| row.project_id.as_deref() == Some(project_id.as_str()))
-            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
-        let folder_id = related
-            .folder_id
-            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
-
+        let (project_id, folder_id, project) = self.task_review_workspace_binding(user_id, &task, &run).await?;
         let ChatFileRef::Project { pe_id, relative_path } = file else {
             return Err(ConversationError::bad_request(
                 "Review file must use a project file reference",
@@ -2118,12 +2154,6 @@ impl ConversationService {
                 "Review file must be a canonical relative DOCX or XLSX path",
             ));
         }
-        let project = self
-            .project_service
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .ok_or_else(|| ConversationError::internal("Project service is not configured"))?;
         let forbidden = || ConversationError::Forbidden {
             reason: "Review file is not in this run's workspace".to_owned(),
         };
@@ -2157,6 +2187,15 @@ impl ConversationService {
         Ok(resolved)
     }
 
+    #[cfg(unix)]
+    fn acquire_review_file_read() -> Result<tokio::sync::SemaphorePermit<'static>, ConversationError> {
+        // A disconnected client does not release the permit before the blocking job exits.
+        static ACTIVE_FILE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        ACTIVE_FILE_READS
+            .try_acquire()
+            .map_err(|_| ConversationError::RateLimited)
+    }
+
     /// Capture the digest of a reviewer-selected file inside this run's bound project workspace.
     /// This is an explicit record of the file at capture time, not a retained Office document.
     #[cfg(unix)]
@@ -2183,15 +2222,19 @@ impl ConversationService {
         })?;
 
         let capture_path = relative_path.clone();
-        let digest = tokio::task::spawn_blocking(move || crate::task_review_file::fingerprint(&root, &capture_path))
-            .await
-            .map_err(|_| ConversationError::internal("Review file capture task failed"))?
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => ConversationError::not_found_reason("Review file not found"),
-                _ => ConversationError::bad_request(
-                    "Review file is unsafe, unavailable, changed during capture, or exceeds 32 MiB",
-                ),
-            })?;
+        let permit = Self::acquire_review_file_read()?;
+        let digest = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::task_review_file::fingerprint(&root, &capture_path)
+        })
+        .await
+        .map_err(|_| ConversationError::internal("Review file capture task failed"))?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => ConversationError::not_found_reason("Review file not found"),
+            _ => ConversationError::bad_request(
+                "Review file is unsafe, unavailable, changed during capture, or exceeds 32 MiB",
+            ),
+        })?;
         let detail = aionui_api_types::TaskReviewFileVersion {
             schema_version: 1,
             project_id: resolved.project_id,
@@ -2280,12 +2323,7 @@ impl ConversationService {
             aionui_project::canonical::uri_to_path(&resolved.root_resource_uri).map_err(|_| workspace_changed())?;
         let path = resolved.relative_path;
         let file = record.file.clone();
-        // Checks and previews share a disk/CPU limit. A disconnected client
-        // does not release the permit before the blocking job actually exits.
-        static ACTIVE_FILE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-        let permit = ACTIVE_FILE_READS
-            .try_acquire()
-            .map_err(|_| ConversationError::RateLimited)?;
+        let permit = Self::acquire_review_file_read()?;
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             operation(&root, &path, &record)
@@ -2458,6 +2496,12 @@ impl ConversationService {
             .count();
         let criteria_total = acceptance_criteria.len();
         let status = run.status;
+        #[cfg(unix)]
+        let review_file_capture_workspace_pe_id = self
+            .task_review_capture_workspace_pe_id(user_id, &task_row, &run_row)
+            .await;
+        #[cfg(not(unix))]
+        let review_file_capture_workspace_pe_id = None;
 
         Ok(TaskReviewResponse {
             task: self.task_session_response_with_runtime(user_id, task_row).await?,
@@ -2469,6 +2513,7 @@ impl ConversationService {
             checkpoints,
             evidence,
             review_file_check_supported: cfg!(unix),
+            review_file_capture_workspace_pe_id,
             review_docx_preview_supported: cfg!(unix),
             review_xlsx_preview_supported: cfg!(unix),
             context_snapshots,
