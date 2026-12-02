@@ -649,6 +649,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "hex",
+ "quick-xml",
  "regex",
  "rustix",
  "serde",
@@ -662,6 +663,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zip",
 ]
 
 [[package]]

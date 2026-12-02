@@ -612,6 +612,16 @@ pub struct TaskReviewFileCheck {
     pub status: TaskReviewFileCheckStatus,
 }
 
+/// A bounded plain-text excerpt, or the reason no registered text can be shown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TaskReviewFilePreview {
+    Ready { text: String, truncated: bool },
+    Differs,
+    Unavailable,
+    UnsupportedFormat,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskReviewSummary {
     pub status: TaskRunStatus,
@@ -635,6 +645,8 @@ pub struct TaskReviewResponse {
     pub evidence: Vec<TaskEvidenceResponse>,
     #[serde(default)]
     pub review_file_check_supported: bool,
+    #[serde(default)]
+    pub review_docx_preview_supported: bool,
     pub context_snapshots: Vec<ContextSnapshot>,
     pub summary: TaskReviewSummary,
 }
