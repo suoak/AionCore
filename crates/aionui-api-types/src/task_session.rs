@@ -580,6 +580,24 @@ pub struct TaskEvidenceResponse {
     pub created_at: i64,
 }
 
+/// Explicit reviewer action; never inferred from agent trace text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordTaskReviewFileRequest {
+    pub file: crate::ChatFileRef,
+}
+
+/// The checked file version observed at capture time, not a retained copy or a claim of authorship.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskReviewFileVersion {
+    pub schema_version: u32,
+    pub project_id: String,
+    pub folder_id: String,
+    pub file: crate::ChatFileRef,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskReviewSummary {
     pub status: TaskRunStatus,

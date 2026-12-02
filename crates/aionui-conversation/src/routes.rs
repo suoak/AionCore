@@ -193,6 +193,10 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/task-sessions/{id}/deliver", post(deliver_task))
         .route("/api/task-sessions/{id}/runs", get(list_task_runs))
         .route("/api/task-sessions/{id}/runs/{run_id}/review", get(get_task_run_review))
+        .route(
+            "/api/task-sessions/{id}/runs/{run_id}/review/files",
+            post(record_task_review_file),
+        )
         .route("/api/task-sessions/{id}/runs/{run_id}/trace", get(get_task_run_trace))
         .route("/api/task-sessions/{id}/runs/{run_id}/replay", get(replay_task_run))
         .route(
@@ -668,6 +672,21 @@ async fn get_task_run_review(
 ) -> Result<Json<ApiResponse<TaskReviewResponse>>, ApiError> {
     Ok(Json(ApiResponse::ok(
         state.service.get_task_run_review(&user.id, &id, &run_id).await?,
+    )))
+}
+
+async fn record_task_review_file(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, run_id)): Path<(String, String)>,
+    body: Result<Json<aionui_api_types::RecordTaskReviewFileRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<aionui_api_types::TaskEvidenceResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(
+        state
+            .service
+            .record_task_review_file(&user.id, &id, &run_id, req)
+            .await?,
     )))
 }
 
