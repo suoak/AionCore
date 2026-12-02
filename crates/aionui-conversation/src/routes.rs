@@ -197,6 +197,10 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
             "/api/task-sessions/{id}/runs/{run_id}/review/files",
             post(record_task_review_file),
         )
+        .route(
+            "/api/task-sessions/{id}/runs/{run_id}/review/files/{evidence_id}/check",
+            get(check_task_review_file),
+        )
         .route("/api/task-sessions/{id}/runs/{run_id}/trace", get(get_task_run_trace))
         .route("/api/task-sessions/{id}/runs/{run_id}/replay", get(replay_task_run))
         .route(
@@ -688,6 +692,21 @@ async fn record_task_review_file(
             .record_task_review_file(&user.id, &id, &run_id, req)
             .await?,
     )))
+}
+
+async fn check_task_review_file(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, run_id, evidence_id)): Path<(String, String, String)>,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    let checked = state
+        .service
+        .check_task_review_file(&user.id, &id, &run_id, &evidence_id)
+        .await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ApiResponse::ok(checked)),
+    ))
 }
 
 async fn get_task_run_trace(

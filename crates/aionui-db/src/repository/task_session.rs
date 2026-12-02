@@ -110,6 +110,13 @@ pub trait ITaskSessionRepository: Send + Sync {
         run_id: &str,
     ) -> Result<Vec<TaskCheckpointRow>, DbError>;
     async fn create_evidence(&self, params: &CreateTaskEvidenceParams<'_>) -> Result<TaskEvidenceRow, DbError>;
+    async fn get_review_file_evidence(
+        &self,
+        user_id: &str,
+        task_session_id: &str,
+        run_id: &str,
+        evidence_id: &str,
+    ) -> Result<Option<TaskEvidenceRow>, DbError>;
     async fn list_evidence(
         &self,
         user_id: &str,

@@ -598,6 +598,20 @@ pub struct TaskReviewFileVersion {
     pub size_bytes: u64,
 }
 
+/// Point-in-time comparison; never returns current file bytes or a reusable proof.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskReviewFileCheckStatus {
+    Matches,
+    Differs,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskReviewFileCheck {
+    pub status: TaskReviewFileCheckStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskReviewSummary {
     pub status: TaskRunStatus,
@@ -619,6 +633,8 @@ pub struct TaskReviewResponse {
     pub trace: Vec<TaskTraceEventResponse>,
     pub checkpoints: Vec<TaskCheckpointResponse>,
     pub evidence: Vec<TaskEvidenceResponse>,
+    #[serde(default)]
+    pub review_file_check_supported: bool,
     pub context_snapshots: Vec<ContextSnapshot>,
     pub summary: TaskReviewSummary,
 }
