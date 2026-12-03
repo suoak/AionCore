@@ -6595,27 +6595,37 @@ impl ConversationService {
         let journal = self.canonical_event_journal();
         let events = journal.replay(user_id, conversation_id).await.unwrap_or_default();
         let policy = crate::approval_audit::fold_approval_policy(&events);
-        let ask_kind = match pending {
-            None => aionui_ai_agent::shared_kernel::ApprovalAskKind::Missing,
-            Some(item) if item.questions.is_some() || item.title.as_deref() == Some("AskUserQuestion") => {
-                aionui_ai_agent::shared_kernel::ApprovalAskKind::AskUserQuestion
-            }
-            Some(_) => aionui_ai_agent::shared_kernel::ApprovalAskKind::Permission,
-        };
-        let (picked, always_allow) = if matches!(&agent, AgentInstance::Aionrs(_)) {
-            crate::approval_audit::aionrs_confirmation_choice(&req.data, pending, req.always_allow)
+        let outcome = if let AgentInstance::Acp(manager) = &agent {
+            let picked = crate::approval_audit::picked_option_id(&req.data);
+            manager.confirm_user_choice(call_id, picked.as_deref(), req.always_allow, policy)?
         } else {
-            (crate::approval_audit::picked_option_id(&req.data), req.always_allow)
-        };
-        let outcome =
-            aionui_ai_agent::shared_kernel::resolve_approval_outcome(policy, picked.as_deref(), always_allow, ask_kind);
-        let (data, always_allow) = if outcome.grants() {
-            (req.data, always_allow)
-        } else {
-            (serde_json::json!("reject"), false)
-        };
+            let ask_kind = match pending {
+                None => aionui_ai_agent::shared_kernel::ApprovalAskKind::Missing,
+                Some(item) if item.questions.is_some() || item.title.as_deref() == Some("AskUserQuestion") => {
+                    aionui_ai_agent::shared_kernel::ApprovalAskKind::AskUserQuestion
+                }
+                Some(_) => aionui_ai_agent::shared_kernel::ApprovalAskKind::Permission,
+            };
+            let (picked, always_allow) = if matches!(&agent, AgentInstance::Aionrs(_)) {
+                crate::approval_audit::aionrs_confirmation_choice(&req.data, pending, req.always_allow)
+            } else {
+                (crate::approval_audit::picked_option_id(&req.data), req.always_allow)
+            };
+            let outcome = aionui_ai_agent::shared_kernel::resolve_approval_outcome(
+                policy,
+                picked.as_deref(),
+                always_allow,
+                ask_kind,
+            );
+            let (data, always_allow) = if outcome.grants() {
+                (req.data, always_allow)
+            } else {
+                (serde_json::json!("reject"), false)
+            };
 
-        agent.confirm(&req.msg_id, call_id, data, always_allow)?;
+            agent.confirm(&req.msg_id, call_id, data, always_allow)?;
+            outcome
+        };
         if let Err(error) = crate::approval_audit::append_approval_decided(
             &journal,
             user_id,

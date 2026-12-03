@@ -2,6 +2,7 @@ use crate::agent_runtime::AgentRuntime;
 use crate::error::AgentError;
 use crate::protocol::acp::{PermissionDecision, PermissionRequest};
 use crate::protocol::events::{AgentStreamEvent, permission_request_to_event_data};
+use crate::shared_kernel::{ApprovalOutcome, ApprovalPolicy};
 use agent_client_protocol::schema::v1::PermissionOptionKind as SdkPermissionOptionKind;
 use aionui_api_types::TEAM_MCP_SERVER_NAME;
 use aionui_common::Confirmation;
@@ -17,6 +18,7 @@ const AUTO_APPROVE_MCP_SERVERS: &[&str] = &[TEAM_MCP_SERVER_NAME];
 struct PendingPermission {
     responder: oneshot::Sender<PermissionDecision>,
     confirmation: Confirmation,
+    offered: Vec<(String, SdkPermissionOptionKind)>,
 }
 
 /// Routes ACP permission requests from the protocol layer to the user
@@ -87,6 +89,12 @@ impl PermissionRouter {
                     PendingPermission {
                         responder: perm_req.response_tx,
                         confirmation,
+                        offered: perm_req
+                            .request
+                            .options
+                            .iter()
+                            .map(|option| (option.option_id.to_string(), option.kind))
+                            .collect(),
                     },
                 ) {
                     let _ = previous.responder.send(PermissionDecision::Cancelled);
@@ -138,6 +146,29 @@ impl PermissionRouter {
         Ok(())
     }
 
+    /// Resolve an explicit UI choice using the Agent's actual pending options.
+    /// Selection, validation, and removal use the same pending request.
+    pub fn confirm_user_choice(
+        &self,
+        call_id: &str,
+        requested: Option<&str>,
+        always_allow: bool,
+        policy: ApprovalPolicy,
+    ) -> Result<ApprovalOutcome, AgentError> {
+        let pending = self
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .remove(call_id)
+            .ok_or_else(|| AgentError::bad_request(format!("Pending ACP permission not found: {call_id}")))?;
+        let (decision, outcome) = resolve_offered_choice(&pending.offered, requested, always_allow, policy);
+        pending
+            .responder
+            .send(decision)
+            .map_err(|_| AgentError::bad_request(format!("Pending ACP permission expired: {call_id}")))?;
+        Ok(outcome)
+    }
+
     /// Cancel all pending permission requests. Called during `stop()` and `kill()`.
     pub fn cancel_all(&self) {
         for (_, pending) in self.pending_permissions.lock().unwrap().drain() {
@@ -167,9 +198,81 @@ impl PermissionRouter {
             PendingPermission {
                 responder,
                 confirmation,
+                offered: Vec::new(),
             },
         );
     }
+}
+
+fn resolve_offered_choice(
+    offered: &[(String, SdkPermissionOptionKind)],
+    requested: Option<&str>,
+    always_allow: bool,
+    policy: ApprovalPolicy,
+) -> (PermissionDecision, ApprovalOutcome) {
+    use ApprovalOutcome::{AllowedOnce, Rejected, Unavailable};
+    use SdkPermissionOptionKind::{AllowAlways, AllowOnce, RejectAlways, RejectOnce};
+
+    if policy == ApprovalPolicy::Never {
+        return (PermissionDecision::Cancelled, Rejected);
+    }
+    let Some(id) = requested.filter(|id| !id.is_empty()) else {
+        return (PermissionDecision::Cancelled, Unavailable);
+    };
+    let mut matching = offered.iter().filter(|(key, _)| key == id);
+    let Some((_, kind)) = matching.next() else {
+        return (PermissionDecision::Cancelled, Unavailable);
+    };
+    if matching.next().is_some() {
+        return (PermissionDecision::Cancelled, Unavailable);
+    }
+    let outcome = match kind {
+        AllowOnce => AllowedOnce,
+        // Do not broaden the existing remembered-grant path. An opaque
+        // allow-once choice is never rewritten to an allow-always option.
+        AllowAlways if always_allow || id == "allow_always" => AllowedOnce,
+        RejectOnce | RejectAlways => Rejected,
+        _ => return (PermissionDecision::Cancelled, Unavailable),
+    };
+    (
+        PermissionDecision::Selected {
+            option_id: id.to_owned(),
+        },
+        outcome,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn offered_acp_option_is_forwarded_verbatim_without_lowering_policy() {
+    use SdkPermissionOptionKind::{AllowAlways, AllowOnce, RejectOnce};
+    let options = [
+        ("one-use-7".to_owned(), AllowOnce),
+        ("remember-choice".to_owned(), AllowAlways),
+        ("not-this-time".to_owned(), RejectOnce),
+    ];
+    let decide = |id, always, policy| resolve_offered_choice(&options, id, always, policy);
+    assert!(matches!(decide(Some("one-use-7"), true, ApprovalPolicy::Ask),
+        (PermissionDecision::Selected { option_id }, ApprovalOutcome::AllowedOnce) if option_id == "one-use-7"));
+    assert!(matches!(
+        decide(Some("allow"), true, ApprovalPolicy::Ask),
+        (PermissionDecision::Cancelled, ApprovalOutcome::Unavailable)
+    ));
+    assert!(matches!(
+        decide(Some("one-use-7"), true, ApprovalPolicy::Never),
+        (PermissionDecision::Cancelled, ApprovalOutcome::Rejected)
+    ));
+    assert!(matches!(decide(Some("not-this-time"), true, ApprovalPolicy::Ask),
+        (PermissionDecision::Selected { option_id }, ApprovalOutcome::Rejected) if option_id == "not-this-time"));
+    assert!(matches!(
+        decide(Some("remember-choice"), false, ApprovalPolicy::Ask),
+        (PermissionDecision::Cancelled, ApprovalOutcome::Unavailable)
+    ));
+    let duplicated = [("same".to_owned(), AllowOnce), ("same".to_owned(), AllowAlways)];
+    assert!(matches!(
+        resolve_offered_choice(&duplicated, Some("same"), true, ApprovalPolicy::Ask),
+        (PermissionDecision::Cancelled, ApprovalOutcome::Unavailable)
+    ));
 }
 
 #[cfg(test)]
