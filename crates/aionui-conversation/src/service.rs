@@ -6254,15 +6254,15 @@ impl ConversationService {
             }
             Some(_) => aionui_ai_agent::shared_kernel::ApprovalAskKind::Permission,
         };
-        let picked = crate::approval_audit::picked_option_id(&req.data);
-        let outcome = aionui_ai_agent::shared_kernel::resolve_approval_outcome(
-            policy,
-            picked.as_deref(),
-            req.always_allow,
-            ask_kind,
-        );
+        let (picked, always_allow) = if matches!(&agent, AgentInstance::Aionrs(_)) {
+            crate::approval_audit::aionrs_confirmation_choice(&req.data, pending, req.always_allow)
+        } else {
+            (crate::approval_audit::picked_option_id(&req.data), req.always_allow)
+        };
+        let outcome =
+            aionui_ai_agent::shared_kernel::resolve_approval_outcome(policy, picked.as_deref(), always_allow, ask_kind);
         let (data, always_allow) = if outcome.grants() {
-            (req.data, req.always_allow)
+            (req.data, always_allow)
         } else {
             (serde_json::json!("reject"), false)
         };
