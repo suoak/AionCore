@@ -66,6 +66,17 @@ pub enum AcpPermissionOptionKind {
     RejectAlways,
 }
 
+impl AcpPermissionOptionKind {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allow_once",
+            Self::AllowAlways => "allow_always",
+            Self::RejectOnce => "reject_once",
+            Self::RejectAlways => "reject_always",
+        }
+    }
+}
+
 impl AcpPermissionEventData {
     pub fn as_confirmation(&self) -> Option<Confirmation> {
         match self {
@@ -128,7 +139,9 @@ impl AcpPermissionRequestData {
                 .map(|opt| ConfirmationOption {
                     label: opt.name.clone(),
                     value: Value::String(opt.option_id.clone()),
-                    params: None,
+                    // Recovery metadata only: never re-interpret an opaque ID
+                    // or label as permission intent on the client.
+                    params: Some([("acp_kind".into(), opt.kind.wire_name().into())].into()),
                 })
                 .collect(),
         }
@@ -186,6 +199,37 @@ mod to_confirmation_tests {
         .to_confirmation();
         let qs = conf.questions.expect("structured questions are carried into recovery");
         assert_eq!(qs[0]["question"], "早餐吃什么？");
+    }
+
+    #[test]
+    fn retains_intent_and_opaque_ids_without_exposing_extra_input() {
+        let mut req = request(json!({"command": "private command"}));
+        req.options = [
+            (AcpPermissionOptionKind::AllowOnce, "reject_once"),
+            (AcpPermissionOptionKind::AllowAlways, "two"),
+            (AcpPermissionOptionKind::RejectOnce, "allow_once"),
+            (AcpPermissionOptionKind::RejectAlways, "four"),
+        ]
+        .into_iter()
+        .map(|(kind, option_id)| AcpPermissionOptionData {
+            option_id: option_id.into(),
+            name: "Display name".into(),
+            kind,
+            meta: None,
+        })
+        .collect();
+
+        let wire = serde_json::to_value(req.to_confirmation()).unwrap();
+        assert_eq!(
+            wire["options"],
+            json!([
+                {"label":"Display name", "value":"reject_once", "params":{"acp_kind":"allow_once"}},
+                {"label":"Display name", "value":"two", "params":{"acp_kind":"allow_always"}},
+                {"label":"Display name", "value":"allow_once", "params":{"acp_kind":"reject_once"}},
+                {"label":"Display name", "value":"four", "params":{"acp_kind":"reject_always"}},
+            ])
+        );
+        assert!(!wire.to_string().contains("private command"));
     }
 
     /// Shape-keyed, not agent-keyed: a `questions` value that is not a list of
