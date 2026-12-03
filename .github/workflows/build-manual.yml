@@ -131,6 +131,8 @@ jobs:
 
           if [[ "${{ matrix.use_cross }}" == "true" ]]; then
             cross build --release --target ${{ matrix.target }} -p aionui-app
+          elif [[ "$RUNNER_OS" == "Windows" ]]; then
+            cargo build --locked --release --target ${{ matrix.target }} -p aionui-app
           else
             cargo build --release --target ${{ matrix.target }} -p aionui-app
           fi
@@ -156,6 +158,12 @@ jobs:
           tar -C target/${{ matrix.target }}/release -czf "dist/${ARCHIVE}" ${{ matrix.binary_name }}
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
 
+      - name: Setup Python for Windows build receipt
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: Package binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -164,10 +172,25 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $archive = "aioncore-${env:COMMIT_SHORT}-${{ matrix.target }}.zip"
-          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" -DestinationPath "dist/${archive}" -Force
+          $binary = "target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
+          Compress-Archive -Path $binary -DestinationPath "dist/${archive}" -Force
+          python scripts/write-windows-core-receipt.py --binary $binary --archive "dist/${archive}" --target '${{ matrix.target }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to record the Windows Core build receipt' }
           "ARCHIVE=${archive}" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Upload manual build artifact
+      - name: Upload Windows manual build artifact and receipt
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            dist/${{ env.ARCHIVE }}
+            dist/aioncore-build.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Unix manual build artifact
+        if: runner.os != 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
