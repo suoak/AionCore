@@ -2070,6 +2070,344 @@ impl ConversationService {
         )
     }
 
+    #[cfg(unix)]
+    async fn task_review_workspace_binding(
+        &self,
+        user_id: &str,
+        task: &TaskSessionRow,
+        run: &TaskRunRow,
+    ) -> Result<(String, String, Arc<ProjectService>), ConversationError> {
+        if run.run_kind != "execution" || run.status != "completed" {
+            return Err(ConversationError::bad_request(
+                "Review file requires a completed execution run",
+            ));
+        }
+        let project_id = task
+            .project_id
+            .clone()
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+        let related = self
+            .conversation_repo
+            .get(user_id, &run.conversation_id)
+            .await?
+            .filter(|row| row.project_id.as_deref() == Some(project_id.as_str()))
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+        let folder_id = related
+            .folder_id
+            .ok_or_else(|| ConversationError::bad_request("Run has no bound project workspace"))?;
+
+        let project = self
+            .project_service
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| ConversationError::internal("Project service is not configured"))?;
+        Ok((project_id, folder_id, project))
+    }
+
+    #[cfg(unix)]
+    async fn task_review_capture_workspace_pe_id(
+        &self,
+        user_id: &str,
+        task: &TaskSessionRow,
+        run: &TaskRunRow,
+    ) -> Option<String> {
+        let (project_id, folder_id, project) = self.task_review_workspace_binding(user_id, task, run).await.ok()?;
+        let detail = project.get_project(user_id, &project_id).await.ok()?;
+        let workspace_id = detail.explorer.workspace_pe_id;
+        detail
+            .explorer
+            .entries
+            .into_iter()
+            .find(|entry| entry.pe_id == workspace_id && entry.folder_id == folder_id && entry.role == "workspace")
+            .map(|entry| entry.pe_id)
+    }
+
+    #[cfg(unix)]
+    async fn resolve_task_review_workspace(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        run_id: &str,
+        file: &ChatFileRef,
+    ) -> Result<aionui_project::ResolvedResource, ConversationError> {
+        let repo = self.task_session_repo()?;
+        let task = repo
+            .get(user_id, task_id)
+            .await?
+            .ok_or_else(|| ConversationError::not_found_reason("Task session not found"))?;
+        let run = repo
+            .get_run(user_id, task_id, run_id)
+            .await?
+            .ok_or_else(|| ConversationError::not_found_reason("Task run not found"))?;
+        let (project_id, folder_id, project) = self.task_review_workspace_binding(user_id, &task, &run).await?;
+        let ChatFileRef::Project { pe_id, relative_path } = file else {
+            return Err(ConversationError::bad_request(
+                "Review file must use a project file reference",
+            ));
+        };
+        if pe_id.len() > 128
+            || !crate::task_review_file::is_office_relative_path(relative_path)
+            || crate::trace_redaction::redact_and_bound(relative_path) != *relative_path
+        {
+            return Err(ConversationError::bad_request(
+                "Review file must be a canonical relative DOCX or XLSX path",
+            ));
+        }
+        let forbidden = || ConversationError::Forbidden {
+            reason: "Review file is not in this run's workspace".to_owned(),
+        };
+        let resolved = project
+            .resolve_reference(
+                user_id,
+                aionui_project::ReferenceInput {
+                    pe_id: pe_id.clone(),
+                    relative_path: relative_path.clone(),
+                    op: aionui_project::FileOp::Read,
+                },
+            )
+            .await
+            .map_err(|_| forbidden())?;
+        if resolved.project_id != project_id
+            || resolved.folder_id != folder_id
+            || resolved.relative_path != *relative_path
+        {
+            return Err(forbidden());
+        }
+        if project
+            .get_project(user_id, &project_id)
+            .await
+            .map_err(|_| forbidden())?
+            .explorer
+            .workspace_pe_id
+            != *pe_id
+        {
+            return Err(forbidden());
+        }
+        Ok(resolved)
+    }
+
+    #[cfg(unix)]
+    fn acquire_review_file_read() -> Result<tokio::sync::SemaphorePermit<'static>, ConversationError> {
+        // A disconnected client does not release the permit before the blocking job exits.
+        static ACTIVE_FILE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        ACTIVE_FILE_READS
+            .try_acquire()
+            .map_err(|_| ConversationError::RateLimited)
+    }
+
+    /// Capture the digest of a reviewer-selected file inside this run's bound project workspace.
+    /// This is an explicit record of the file at capture time, not a retained Office document.
+    #[cfg(unix)]
+    pub async fn record_task_review_file(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        run_id: &str,
+        request: aionui_api_types::RecordTaskReviewFileRequest,
+    ) -> Result<TaskEvidenceResponse, ConversationError> {
+        let resolved = self
+            .resolve_task_review_workspace(user_id, task_id, run_id, &request.file)
+            .await?;
+        let ChatFileRef::Project { pe_id, relative_path } = request.file else {
+            return Err(ConversationError::internal(
+                "Review file reference must be a project file",
+            ));
+        };
+        let repo = self.task_session_repo()?;
+        let root = aionui_project::canonical::uri_to_path(&resolved.root_resource_uri).map_err(|_| {
+            ConversationError::Forbidden {
+                reason: "Review file is not in this run's workspace".into(),
+            }
+        })?;
+
+        let capture_path = relative_path.clone();
+        let permit = Self::acquire_review_file_read()?;
+        let digest = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::task_review_file::fingerprint(&root, &capture_path)
+        })
+        .await
+        .map_err(|_| ConversationError::internal("Review file capture task failed"))?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => ConversationError::not_found_reason("Review file not found"),
+            _ => ConversationError::bad_request(
+                "Review file is unsafe, unavailable, changed during capture, or exceeds 32 MiB",
+            ),
+        })?;
+        let detail = aionui_api_types::TaskReviewFileVersion {
+            schema_version: 1,
+            project_id: resolved.project_id,
+            folder_id: resolved.folder_id,
+            file: ChatFileRef::Project {
+                pe_id: pe_id.clone(),
+                relative_path,
+            },
+            sha256: digest.0,
+            size_bytes: digest.1,
+        };
+        let metadata = serde_json::to_string(&detail)
+            .map_err(|_| ConversationError::internal("Could not encode review file metadata"))?;
+        let row = repo
+            .create_evidence(&aionui_db::CreateTaskEvidenceParams {
+                user_id,
+                task_session_id: task_id,
+                run_id,
+                trace_event_id: None,
+                criterion_id: None,
+                kind: "review_file_version",
+                summary: "Reviewer recorded an Office file version",
+                reference: None,
+                metadata: &metadata,
+                review_workspace: Some(aionui_db::ReviewFileWorkspace {
+                    project_id: &detail.project_id,
+                    folder_id: &detail.folder_id,
+                    pe_id: &pe_id,
+                    root_uri: &resolved.root_resource_uri,
+                }),
+                created_at: now_ms(),
+            })
+            .await?;
+        task_evidence_response(row)
+    }
+
+    #[cfg(not(unix))]
+    pub async fn record_task_review_file(
+        &self,
+        _user_id: &str,
+        _task_id: &str,
+        _run_id: &str,
+        _request: aionui_api_types::RecordTaskReviewFileRequest,
+    ) -> Result<TaskEvidenceResponse, ConversationError> {
+        Err(ConversationError::CapabilityUnsupported {
+            capability: "task_review_file_capture".into(),
+        })
+    }
+
+    #[cfg(unix)]
+    async fn with_review_file<T: Send + 'static>(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        run_id: &str,
+        evidence_id: &str,
+        operation: impl FnOnce(&Path, &str, &aionui_api_types::TaskReviewFileVersion) -> T + Send + 'static,
+    ) -> Result<T, ConversationError> {
+        use aionui_api_types::TaskReviewFileVersion;
+        let repo = self.task_session_repo()?;
+        let row = repo
+            .get_review_file_evidence(user_id, task_id, run_id, evidence_id)
+            .await?
+            .ok_or_else(|| ConversationError::not_found_reason("Review file record not found"))?;
+        let record: TaskReviewFileVersion = serde_json::from_str(&row.metadata)
+            .map_err(|_| ConversationError::bad_request("Invalid saved review file record"))?;
+        if record.schema_version != 1
+            || record.sha256.len() != 64
+            || !record
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ConversationError::bad_request("Invalid saved review file record"));
+        }
+        let workspace_changed = || ConversationError::Forbidden {
+            reason: "Review file is no longer in this run's recorded workspace".into(),
+        };
+        let resolved = self
+            .resolve_task_review_workspace(user_id, task_id, run_id, &record.file)
+            .await?;
+        if resolved.project_id != record.project_id || resolved.folder_id != record.folder_id {
+            return Err(workspace_changed());
+        }
+        let root =
+            aionui_project::canonical::uri_to_path(&resolved.root_resource_uri).map_err(|_| workspace_changed())?;
+        let path = resolved.relative_path;
+        let file = record.file.clone();
+        let permit = Self::acquire_review_file_read()?;
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            operation(&root, &path, &record)
+        })
+        .await
+        .map_err(|_| ConversationError::internal("Review file read task failed"))?;
+
+        // Do not return a result if the task or workspace changed during the blocking read.
+        let current = self
+            .resolve_task_review_workspace(user_id, task_id, run_id, &file)
+            .await?;
+        if current.project_id != resolved.project_id
+            || current.folder_id != resolved.folder_id
+            || current.root_resource_uri != resolved.root_resource_uri
+        {
+            return Err(workspace_changed());
+        }
+        Ok(result)
+    }
+
+    /// Compare the current workspace bytes with a saved observation, without writing evidence.
+    #[cfg(unix)]
+    pub async fn check_task_review_file(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        run_id: &str,
+        evidence_id: &str,
+    ) -> Result<aionui_api_types::TaskReviewFileCheck, ConversationError> {
+        use aionui_api_types::{TaskReviewFileCheck, TaskReviewFileCheckStatus};
+        self.with_review_file(user_id, task_id, run_id, evidence_id, |root, path, record| {
+            let status = match crate::task_review_file::fingerprint(root, path) {
+                Ok((sha256, size)) if sha256 == record.sha256 && size == record.size_bytes => {
+                    TaskReviewFileCheckStatus::Matches
+                }
+                Ok(_) => TaskReviewFileCheckStatus::Differs,
+                Err(_) => TaskReviewFileCheckStatus::Unavailable,
+            };
+            TaskReviewFileCheck { status }
+        })
+        .await
+    }
+
+    /// Parse only the exact bytes whose digest matches the saved review record.
+    #[cfg(unix)]
+    pub async fn preview_task_review_file(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        run_id: &str,
+        evidence_id: &str,
+    ) -> Result<aionui_api_types::TaskReviewFilePreview, ConversationError> {
+        self.with_review_file(user_id, task_id, run_id, evidence_id, |root, path, record| {
+            crate::task_review_file::preview_office(root, path, &record.sha256, record.size_bytes)
+        })
+        .await
+    }
+
+    #[cfg(not(unix))]
+    pub async fn preview_task_review_file(
+        &self,
+        _user_id: &str,
+        _task_id: &str,
+        _run_id: &str,
+        _evidence_id: &str,
+    ) -> Result<aionui_api_types::TaskReviewFilePreview, ConversationError> {
+        Err(ConversationError::CapabilityUnsupported {
+            capability: "task_review_office_preview".into(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub async fn check_task_review_file(
+        &self,
+        _user_id: &str,
+        _task_id: &str,
+        _run_id: &str,
+        _evidence_id: &str,
+    ) -> Result<aionui_api_types::TaskReviewFileCheck, ConversationError> {
+        Err(ConversationError::CapabilityUnsupported {
+            capability: "task_review_file_check".into(),
+        })
+    }
+
     pub async fn get_task_run_review(
         &self,
         user_id: &str,
@@ -2158,6 +2496,12 @@ impl ConversationService {
             .count();
         let criteria_total = acceptance_criteria.len();
         let status = run.status;
+        #[cfg(unix)]
+        let review_file_capture_workspace_pe_id = self
+            .task_review_capture_workspace_pe_id(user_id, &task_row, &run_row)
+            .await;
+        #[cfg(not(unix))]
+        let review_file_capture_workspace_pe_id = None;
 
         Ok(TaskReviewResponse {
             task: self.task_session_response_with_runtime(user_id, task_row).await?,
@@ -2168,6 +2512,10 @@ impl ConversationService {
             trace,
             checkpoints,
             evidence,
+            review_file_check_supported: cfg!(unix),
+            review_file_capture_workspace_pe_id,
+            review_docx_preview_supported: cfg!(unix),
+            review_xlsx_preview_supported: cfg!(unix),
             context_snapshots,
             summary: TaskReviewSummary {
                 status,

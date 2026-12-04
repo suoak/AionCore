@@ -110,6 +110,13 @@ pub trait ITaskSessionRepository: Send + Sync {
         run_id: &str,
     ) -> Result<Vec<TaskCheckpointRow>, DbError>;
     async fn create_evidence(&self, params: &CreateTaskEvidenceParams<'_>) -> Result<TaskEvidenceRow, DbError>;
+    async fn get_review_file_evidence(
+        &self,
+        user_id: &str,
+        task_session_id: &str,
+        run_id: &str,
+        evidence_id: &str,
+    ) -> Result<Option<TaskEvidenceRow>, DbError>;
     async fn list_evidence(
         &self,
         user_id: &str,
@@ -263,6 +270,14 @@ pub struct CreateTaskCheckpointParams<'a> {
     pub created_at: TimestampMs,
 }
 
+/// Recheck the original project and run binding atomically when recording a review file.
+pub struct ReviewFileWorkspace<'a> {
+    pub project_id: &'a str,
+    pub folder_id: &'a str,
+    pub pe_id: &'a str,
+    pub root_uri: &'a str,
+}
+
 pub struct CreateTaskEvidenceParams<'a> {
     pub user_id: &'a str,
     pub task_session_id: &'a str,
@@ -273,6 +288,7 @@ pub struct CreateTaskEvidenceParams<'a> {
     pub summary: &'a str,
     pub reference: Option<&'a str>,
     pub metadata: &'a str,
+    pub review_workspace: Option<ReviewFileWorkspace<'a>>,
     pub created_at: TimestampMs,
 }
 

@@ -193,6 +193,18 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/task-sessions/{id}/deliver", post(deliver_task))
         .route("/api/task-sessions/{id}/runs", get(list_task_runs))
         .route("/api/task-sessions/{id}/runs/{run_id}/review", get(get_task_run_review))
+        .route(
+            "/api/task-sessions/{id}/runs/{run_id}/review/files",
+            post(record_task_review_file),
+        )
+        .route(
+            "/api/task-sessions/{id}/runs/{run_id}/review/files/{evidence_id}/check",
+            get(check_task_review_file),
+        )
+        .route(
+            "/api/task-sessions/{id}/runs/{run_id}/review/files/{evidence_id}/preview",
+            get(preview_task_review_file),
+        )
         .route("/api/task-sessions/{id}/runs/{run_id}/trace", get(get_task_run_trace))
         .route("/api/task-sessions/{id}/runs/{run_id}/replay", get(replay_task_run))
         .route(
@@ -669,6 +681,50 @@ async fn get_task_run_review(
     Ok(Json(ApiResponse::ok(
         state.service.get_task_run_review(&user.id, &id, &run_id).await?,
     )))
+}
+
+async fn record_task_review_file(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, run_id)): Path<(String, String)>,
+    body: Result<Json<aionui_api_types::RecordTaskReviewFileRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<aionui_api_types::TaskEvidenceResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(
+        state
+            .service
+            .record_task_review_file(&user.id, &id, &run_id, req)
+            .await?,
+    )))
+}
+
+async fn check_task_review_file(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, run_id, evidence_id)): Path<(String, String, String)>,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    let checked = state
+        .service
+        .check_task_review_file(&user.id, &id, &run_id, &evidence_id)
+        .await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ApiResponse::ok(checked)),
+    ))
+}
+
+async fn preview_task_review_file(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, run_id, evidence_id)): Path<(String, String, String)>,
+) -> impl axum::response::IntoResponse {
+    let result = state
+        .service
+        .preview_task_review_file(&user.id, &id, &run_id, &evidence_id)
+        .await
+        .map(|extracted| Json(ApiResponse::ok(extracted)))
+        .map_err(ApiError::from);
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], result)
 }
 
 async fn get_task_run_trace(

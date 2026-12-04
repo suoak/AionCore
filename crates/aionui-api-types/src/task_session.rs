@@ -580,6 +580,56 @@ pub struct TaskEvidenceResponse {
     pub created_at: i64,
 }
 
+/// Explicit reviewer action; never inferred from agent trace text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordTaskReviewFileRequest {
+    pub file: crate::ChatFileRef,
+}
+
+/// The checked file version observed at capture time, not a retained copy or a claim of authorship.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskReviewFileVersion {
+    pub schema_version: u32,
+    pub project_id: String,
+    pub folder_id: String,
+    pub file: crate::ChatFileRef,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Point-in-time comparison; never returns current file bytes or a reusable proof.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskReviewFileCheckStatus {
+    Matches,
+    Differs,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskReviewFileCheck {
+    pub status: TaskReviewFileCheckStatus,
+}
+
+/// A bounded plain-text excerpt, or the reason no registered text can be shown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TaskReviewFilePreview {
+    Ready {
+        text: String,
+        truncated: bool,
+    },
+    Table {
+        sheet: String,
+        rows: Vec<Vec<String>>,
+        truncated: bool,
+    },
+    Differs,
+    Unavailable,
+    UnsupportedFormat,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskReviewSummary {
     pub status: TaskRunStatus,
@@ -601,6 +651,15 @@ pub struct TaskReviewResponse {
     pub trace: Vec<TaskTraceEventResponse>,
     pub checkpoints: Vec<TaskCheckpointResponse>,
     pub evidence: Vec<TaskEvidenceResponse>,
+    #[serde(default)]
+    pub review_file_check_supported: bool,
+    /// Authoritative workspace entry for explicit file registration, when available for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_file_capture_workspace_pe_id: Option<String>,
+    #[serde(default)]
+    pub review_docx_preview_supported: bool,
+    #[serde(default)]
+    pub review_xlsx_preview_supported: bool,
     pub context_snapshots: Vec<ContextSnapshot>,
     pub summary: TaskReviewSummary,
 }
