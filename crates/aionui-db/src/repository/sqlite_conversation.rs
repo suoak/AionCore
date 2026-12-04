@@ -204,6 +204,9 @@ impl SqliteConversationRepository {
         }
     }
 
+    // Compare the same tuple used by ORDER BY. Unlike an OR over equality
+    // and inequality, SQLite can seek the existing conversation/timestamp
+    // index at the cursor timestamp before applying the ID tie-breaker.
     async fn visible_message_exists_before(
         &self,
         user_id: &str,
@@ -216,13 +219,12 @@ impl SqliteConversationRepository {
                 INNER JOIN conversations c ON c.id = m.conversation_id \
                 WHERE c.user_id = ? \
                   AND m.conversation_id = ? \
-                  AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
+                  AND (m.created_at, m.id) < (?, ?) \
                   AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
              )",
         )
         .bind(user_id)
         .bind(conv_id)
-        .bind(cursor.created_at)
         .bind(cursor.created_at)
         .bind(&cursor.id)
         .fetch_one(&self.pool)
@@ -243,13 +245,12 @@ impl SqliteConversationRepository {
                 INNER JOIN conversations c ON c.id = m.conversation_id \
                 WHERE c.user_id = ? \
                   AND m.conversation_id = ? \
-                  AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
+                  AND (m.created_at, m.id) > (?, ?) \
                   AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
              )",
         )
         .bind(user_id)
         .bind(conv_id)
-        .bind(cursor.created_at)
         .bind(cursor.created_at)
         .bind(&cursor.id)
         .fetch_one(&self.pool)
@@ -1034,14 +1035,13 @@ impl IConversationRepository for SqliteConversationRepository {
                       INNER JOIN conversations c ON c.id = m.conversation_id \
                       WHERE c.user_id = ? \
                         AND m.conversation_id = ? \
-                        AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
+                        AND (m.created_at, m.id) < (?, ?) \
                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
                       ORDER BY m.created_at DESC, m.id DESC \
                       LIMIT ?",
                 )
                 .bind(user_id)
                 .bind(conv_id)
-                .bind(cursor.created_at)
                 .bind(cursor.created_at)
                 .bind(&cursor.id)
                 .bind(fetch_limit)
@@ -1057,14 +1057,13 @@ impl IConversationRepository for SqliteConversationRepository {
                       INNER JOIN conversations c ON c.id = m.conversation_id \
                       WHERE c.user_id = ? \
                         AND m.conversation_id = ? \
-                        AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
+                        AND (m.created_at, m.id) > (?, ?) \
                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
                       ORDER BY m.created_at ASC, m.id ASC \
                       LIMIT ?",
                 )
                 .bind(user_id)
                 .bind(conv_id)
-                .bind(cursor.created_at)
                 .bind(cursor.created_at)
                 .bind(&cursor.id)
                 .bind(fetch_limit)
@@ -1095,14 +1094,13 @@ impl IConversationRepository for SqliteConversationRepository {
                       INNER JOIN conversations c ON c.id = m.conversation_id \
                       WHERE c.user_id = ? \
                         AND m.conversation_id = ? \
-                        AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
+                        AND (m.created_at, m.id) < (?, ?) \
                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
                       ORDER BY m.created_at DESC, m.id DESC \
                       LIMIT ?",
                 )
                 .bind(user_id)
                 .bind(conv_id)
-                .bind(anchor.created_at)
                 .bind(anchor.created_at)
                 .bind(&anchor.id)
                 .bind(side_limit)
@@ -1115,14 +1113,13 @@ impl IConversationRepository for SqliteConversationRepository {
                       INNER JOIN conversations c ON c.id = m.conversation_id \
                       WHERE c.user_id = ? \
                         AND m.conversation_id = ? \
-                        AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
+                        AND (m.created_at, m.id) > (?, ?) \
                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
                       ORDER BY m.created_at ASC, m.id ASC \
                       LIMIT ?",
                 )
                 .bind(user_id)
                 .bind(conv_id)
-                .bind(anchor.created_at)
                 .bind(anchor.created_at)
                 .bind(&anchor.id)
                 .bind(side_limit)
