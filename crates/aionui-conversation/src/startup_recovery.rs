@@ -31,13 +31,8 @@ struct ReplayedConversationInput {
 enum StartupRecoveryAction {
     FinishVisibleOutput,
     FinishEmptyPlaceholder,
-    /// A tool_call/tool_group row left on `work` by a previous process. At
-    /// startup this is dead BY DEFINITION — the CLI process group died with the
-    /// old aioncore, so no terminal will ever be reported (a hard kill runs
-    /// neither the pump's teardown settle nor leaves anyone to resume). The
-    /// row's CONTENT status must be rewritten too: the frontend renders the
-    /// embedded status, and `hasRunningToolMessages` would keep the View Steps
-    /// spinner alive off a `finish` row whose content still says running.
+    /// Retire the previous runtime's spinner. An ended runtime is not proof
+    /// that a dispatched action was rolled back or never affected its target.
     SettleToolRow,
 }
 
@@ -72,7 +67,7 @@ impl ConversationService {
             };
             if matches!(action, StartupRecoveryAction::SettleToolRow) {
                 let identifiers = recovered_tool_identifiers(&row);
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "type": "tool_execution_recovery",
                     "visibility": "host",
                     "data": {
@@ -84,6 +79,9 @@ impl ConversationService {
                         "terminal_state": "canceled",
                     }
                 });
+                if content.is_some() {
+                    payload["data"]["operation_outcome"] = serde_json::json!("unconfirmed");
+                }
                 let event_id =
                     crate::stream_persistence::canonical_event_id(&format!("tool_recovery:{}", row.id), &payload);
                 if let Err(error) = self
@@ -517,7 +515,11 @@ fn settle_tool_row_content(row_type: &str, content: &str) -> Option<String> {
             if !stale {
                 return None;
             }
-            value["status"] = serde_json::Value::String("canceled".into());
+            if !value.is_object() {
+                return None;
+            }
+            value["status"] = serde_json::json!("canceled");
+            value["recovery_outcome"] = serde_json::json!("unconfirmed");
             Some(value.to_string())
         }
         "tool_group" => {
@@ -528,8 +530,10 @@ fn settle_tool_row_content(row_type: &str, content: &str) -> Option<String> {
                     .get("status")
                     .and_then(|s| s.as_str())
                     .is_none_or(|s| !matches!(s, "Success" | "Error" | "Canceled"));
-                if stale {
-                    entry["status"] = serde_json::Value::String("Canceled".into());
+                if stale && let Some(entry) = entry.as_object_mut() {
+                    entry.insert("status".into(), serde_json::json!("Canceled"));
+                    entry.insert("recovery_outcome".into(), serde_json::json!("unconfirmed"));
+                    entry.remove("confirmationDetails");
                     changed = true;
                 }
             }
@@ -725,7 +729,13 @@ mod tests {
         let out = settle_tool_row_content("tool_call", &card).expect("running → rewritten");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["status"], "canceled");
-        assert_eq!(v["name"], "Bash", "only the status changes");
+        assert_eq!(v["name"], "Bash");
+        assert_eq!(v["recovery_outcome"], "unconfirmed");
+        assert!(
+            settle_tool_row_content("tool_call", &out).is_none(),
+            "recovery is idempotent"
+        );
+        assert!(settle_tool_row_content("tool_call", "[1]").is_none());
 
         let done = serde_json::json!({"call_id": "t1", "status": "completed"}).to_string();
         assert!(
@@ -735,13 +745,16 @@ mod tests {
 
         // tool_group: PascalCase vocabulary, per entry.
         let group = serde_json::json!([
-            {"call_id": "a", "name": "run:A", "status": "Executing"},
+            {"call_id": "a", "name": "run:A", "status": "Executing", "confirmationDetails": {"type":"edit"}},
             {"call_id": "b", "name": "run:B", "status": "Success"}
         ])
         .to_string();
         let out = settle_tool_row_content("tool_group", &group).expect("one executing entry");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v[0]["status"], "Canceled");
+        assert_eq!(v[0]["recovery_outcome"], "unconfirmed");
+        assert!(v[0].get("confirmationDetails").is_none());
+        assert!(v[1].get("recovery_outcome").is_none());
         assert_eq!(v[1]["status"], "Success", "terminal entries keep their outcome");
 
         let all_done = serde_json::json!([{"call_id": "a", "status": "Success"}]).to_string();

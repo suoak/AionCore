@@ -298,6 +298,40 @@ pub(super) async fn build(
     Ok(AgentInstance::Aionrs(Arc::new(agent)))
 }
 
+/// The pinned aionrs SessionManager reports a missing session as an untyped
+/// anyhow error. Recognize only that exact sentinel; an I/O, decode, or lock
+/// failure must not select a fallback history or masquerade as a fresh session.
+fn load_saved_session(manager: &SessionManager, expected_id: &str) -> Result<Option<Session>, AgentError> {
+    if expected_id.trim().is_empty() || expected_id == "latest" {
+        return Err(AgentError::bad_request("A concrete aionrs session ID is required"));
+    }
+    match manager.load(expected_id) {
+        Ok(session) if session.id == expected_id => Ok(Some(session)),
+        Ok(_) => {
+            warn!(
+                session_id = expected_id,
+                reason = "identity_mismatch",
+                "Saved aionrs session not attached"
+            );
+            Err(AgentError::bad_request(
+                "The saved aionrs session does not match this conversation. A different session was not opened.",
+            ))
+        }
+        Err(error) if error.to_string() == format!("Session '{expected_id}' not found") => Ok(None),
+        Err(_) => {
+            // Avoid logging file contents, parser inputs, or local paths.
+            warn!(
+                session_id = expected_id,
+                reason = "load_failed",
+                "Saved aionrs session not attached"
+            );
+            Err(AgentError::bad_request(
+                "The saved aionrs session could not be read. No fallback session was opened.",
+            ))
+        }
+    }
+}
+
 /// Resolve the session an aionrs build starts from.
 ///
 /// Order: an existing session for this conversation (primary layout, then the
@@ -316,7 +350,7 @@ fn resolve_build_session(
     fork: Option<&ForkSpec>,
 ) -> Result<Option<Session>, AgentError> {
     let session_mgr = SessionManager::new(session_directory.to_path_buf(), 100);
-    if let Ok(mut session) = session_mgr.load(conversation_id) {
+    if let Some(mut session) = load_saved_session(&session_mgr, conversation_id)? {
         let dropped = sanitize_session_messages(&mut session.messages);
         info!(
             conversation_id = %conversation_id,
@@ -331,7 +365,7 @@ fn resolve_build_session(
     // Fallback: old architecture stored sessions inside the workspace.
     let legacy_dir = Path::new(workspace).join(".aionrs/sessions");
     let legacy_mgr = SessionManager::new(legacy_dir, 100);
-    if let Ok(mut session) = legacy_mgr.load(conversation_id) {
+    if let Some(mut session) = load_saved_session(&legacy_mgr, conversation_id)? {
         let dropped = sanitize_session_messages(&mut session.messages);
         info!(
             conversation_id = %conversation_id,
@@ -355,21 +389,21 @@ fn resolve_build_session(
     // state. The error surfaces through the `runtime/ensure` call the
     // frontend issues right after forking.
     if let Some(fork) = fork {
-        let parent = session_mgr
-            .load(&fork.parent_session_id)
-            .or_else(|_| legacy_mgr.load(&fork.parent_session_id))
-            .map_err(|error| {
-                warn!(
-                    conversation_id = %conversation_id,
-                    parent_session_id = %fork.parent_session_id,
-                    error = %error,
-                    "Fork parent session not found"
-                );
-                AgentError::bad_request(format!(
-                    "Cannot fork: the parent conversation's session '{}' no longer exists",
-                    fork.parent_session_id
-                ))
-            })?;
+        let parent = match load_saved_session(&session_mgr, &fork.parent_session_id)? {
+            Some(parent) => Some(parent),
+            None => load_saved_session(&legacy_mgr, &fork.parent_session_id)?,
+        }
+        .ok_or_else(|| {
+            warn!(
+                conversation_id = %conversation_id,
+                parent_session_id = %fork.parent_session_id,
+                "Fork parent session not found"
+            );
+            AgentError::bad_request(format!(
+                "Cannot fork: the parent conversation's session '{}' no longer exists",
+                fork.parent_session_id
+            ))
+        })?;
         let boundary = match fork.last_turn_id.as_deref() {
             Some(anchor) => ForkBoundary::AtTurn(anchor),
             None => ForkBoundary::Head,
@@ -2350,6 +2384,79 @@ mod tests {
             "the pre-existing session, not a re-fork of the parent"
         );
         assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn resolve_build_session_rejects_corrupt_primary_even_with_valid_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary");
+        let workspace = dir.path().join("workspace");
+        let legacy = workspace.join(".aionrs/sessions");
+        seeded_parent_session(&legacy, "conv");
+        let state = primary.join("conv/state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"{invalid").unwrap();
+
+        let err = resolve_build_session(&primary, workspace.to_str().unwrap(), "conv", None).unwrap_err();
+        assert!(matches!(err, AgentError::BadRequest(_)));
+        assert!(err.to_string().contains("could not be read"));
+        assert_eq!(std::fs::read(&state).unwrap(), b"{invalid");
+    }
+
+    #[test]
+    fn resolve_build_session_rejects_wrong_embedded_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = seeded_parent_session(dir.path(), "unrelated");
+        let state = dir.path().join("conv/state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, serde_json::to_vec(&session).unwrap()).unwrap();
+
+        let err = resolve_build_session(dir.path(), "/nonexistent-workspace", "conv", None).unwrap_err();
+        assert!(matches!(err, AgentError::BadRequest(_)));
+        assert!(err.to_string().contains("does not match"));
+    }
+
+    #[test]
+    fn resolve_build_session_uses_legacy_only_when_primary_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary");
+        let workspace = dir.path().join("workspace");
+        seeded_parent_session(&workspace.join(".aionrs/sessions"), "conv");
+        let restored = resolve_build_session(&primary, workspace.to_str().unwrap(), "conv", None)
+            .expect("legacy read")
+            .expect("legacy exists");
+        assert_eq!(restored.id, "conv");
+        assert_eq!(restored.messages.len(), 2);
+    }
+
+    #[test]
+    fn resolve_build_session_will_not_attach_latest_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        seeded_parent_session(dir.path(), "unrelated");
+        assert!(matches!(
+            resolve_build_session(dir.path(), "/nonexistent-workspace", "latest", None),
+            Err(AgentError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_build_session_rejects_corrupt_fork_parent_without_writing_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary");
+        let workspace = dir.path().join("workspace");
+        seeded_parent_session(&workspace.join(".aionrs/sessions"), "parent");
+        let state = primary.join("parent/state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"{invalid").unwrap();
+        let err = resolve_build_session(
+            &primary,
+            workspace.to_str().unwrap(),
+            "child",
+            Some(&head_fork_spec("parent")),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AgentError::BadRequest(_)));
+        assert!(!primary.join("child/state.json").exists());
     }
 
     #[test]

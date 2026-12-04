@@ -1779,6 +1779,17 @@ impl AcpAgentManager {
         self.permission_router.get_confirmations()
     }
 
+    pub fn confirm_user_choice(
+        &self,
+        call_id: &str,
+        requested: Option<&str>,
+        always_allow: bool,
+        policy: crate::shared_kernel::ApprovalPolicy,
+    ) -> Result<crate::shared_kernel::ApprovalOutcome, AgentError> {
+        self.permission_router
+            .confirm_user_choice(call_id, requested, always_allow, policy)
+    }
+
     /// Submit a permission response for a pending tool call. ACP confirms
     /// always carry an `option_id`; `always_allow` is consumed by the CLI
     /// and is not reflected in the local approval memory (the ACP CLI
