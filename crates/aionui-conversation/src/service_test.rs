@@ -8140,6 +8140,45 @@ async fn confirm_with_always_allow_stores_approval() {
 }
 
 #[tokio::test]
+async fn confirm_always_allow_flag_with_unknown_or_reject_value_fails_closed() {
+    for value in ["not-an-option", "reject", ""] {
+        let (svc, _broadcaster, _repo, _task_mgr) = make_service();
+        let task_mgr = Arc::new(MockTaskManager::new());
+        let conv = svc.create("user_1", make_create_req()).await.unwrap();
+        let agent = AgentInstance::Mock(Arc::new(MockAgent::with_confirmations(
+            &conv.id,
+            make_test_confirmations(),
+        )));
+        task_mgr.insert_agent(&conv.id, agent);
+
+        let req = aionui_api_types::ConfirmRequest {
+            msg_id: "msg-1".into(),
+            data: json!({ "value": value }),
+            always_allow: true,
+        };
+        let task_mgr_arc: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+        svc.confirm("user_1", &conv.id, "call-1", req, &task_mgr_arc)
+            .await
+            .unwrap();
+
+        // The legacy flag alone must not grant, so nothing is remembered.
+        let agent = task_mgr.get_task(&conv.id).unwrap();
+        assert!(
+            !agent.check_approval("edit_file", Some("bash")),
+            "{value:?} with always_allow must not record a grant"
+        );
+        let events = svc.canonical_event_journal().replay("user_1", &conv.id).await.unwrap();
+        let expected = if value == "reject" { "rejected" } else { "unavailable" };
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "ApprovalDecided" && event.payload["data"]["outcome"] == expected),
+            "{value:?} must be journaled as {expected}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn confirm_nonexistent_call_id_returns_not_found() {
     let (svc, _broadcaster, _repo, _task_mgr) = make_service();
     let task_mgr = Arc::new(MockTaskManager::new());

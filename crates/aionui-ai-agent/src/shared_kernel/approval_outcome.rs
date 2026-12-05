@@ -76,10 +76,14 @@ const PERM_REJECT: &str = "reject";
 /// request is `cancelled`. Unknown or empty picks on a permission card are
 /// `unavailable`. AskUserQuestion still accepts a non-empty label as a grant
 /// so the dedicated question path's labels keep working.
+///
+/// `always_allow` never grants on its own: it is only an overlay a caller may
+/// apply after a real grant. A reject, unknown or missing pick sent with the
+/// flag still fails closed.
 pub fn resolve_approval_outcome(
     policy: ApprovalPolicy,
     picked: Option<&str>,
-    always_allow: bool,
+    _always_allow: bool,
     ask_kind: ApprovalAskKind,
 ) -> ApprovalOutcome {
     if matches!(policy, ApprovalPolicy::Never) {
@@ -88,9 +92,7 @@ pub fn resolve_approval_outcome(
     if matches!(ask_kind, ApprovalAskKind::Missing) {
         return ApprovalOutcome::Cancelled;
     }
-    if always_allow {
-        return ApprovalOutcome::AllowedOnce;
-    }
+    // `_always_allow` widens the scope of a grant; it never creates one.
     match picked {
         Some(PERM_REJECT) => ApprovalOutcome::Rejected,
         Some(PERM_ALLOW) | Some(PERM_ALLOW_ALWAYS) => ApprovalOutcome::AllowedOnce,
@@ -135,6 +137,35 @@ mod tests {
                 ApprovalAskKind::Permission
             ),
             ApprovalOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn always_allow_flag_never_grants_by_itself() {
+        let permission = ApprovalAskKind::Permission;
+        assert_eq!(
+            resolve_approval_outcome(ApprovalPolicy::Ask, None, true, permission),
+            ApprovalOutcome::Unavailable
+        );
+        assert_eq!(
+            resolve_approval_outcome(ApprovalPolicy::Ask, Some("not-a-real-option"), true, permission),
+            ApprovalOutcome::Unavailable
+        );
+        assert_eq!(
+            resolve_approval_outcome(ApprovalPolicy::Ask, Some("reject"), true, permission),
+            ApprovalOutcome::Rejected
+        );
+        assert_eq!(
+            resolve_approval_outcome(ApprovalPolicy::Ask, Some(""), true, ApprovalAskKind::AskUserQuestion),
+            ApprovalOutcome::Unavailable
+        );
+        assert_eq!(
+            resolve_approval_outcome(ApprovalPolicy::Ask, Some("allow_always"), true, permission),
+            ApprovalOutcome::AllowedOnce
+        );
+        assert_eq!(
+            resolve_approval_outcome(ApprovalPolicy::Ask, Some("allow"), true, permission),
+            ApprovalOutcome::AllowedOnce
         );
     }
 

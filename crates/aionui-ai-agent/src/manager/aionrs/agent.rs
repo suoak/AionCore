@@ -784,6 +784,19 @@ impl AionrsAgentManager {
     }
 }
 
+/// What an already-resolved confirm body grants on the aionrs tool approval
+/// manager. Fails closed: only an explicit grant value approves; `cancel`,
+/// `reject`, unknown, empty or missing values deny. `proceed_always` /
+/// `allow_always` remember the grant; the legacy flag can widen any grant.
+pub(crate) fn aionrs_grant_scope(data: &Value, always_allow: bool) -> Option<ApprovalScope> {
+    match data.get("value").and_then(Value::as_str)? {
+        "proceed_always" | "allow_always" => Some(ApprovalScope::Always),
+        "proceed_once" | "allow" if always_allow => Some(ApprovalScope::Always),
+        "proceed_once" | "allow" => Some(ApprovalScope::Once),
+        _ => None,
+    }
+}
+
 /// Aionrs-specific operations reached through `AgentInstance::Aionrs(..)`
 /// matches in the routes + services.
 impl AionrsAgentManager {
@@ -792,32 +805,26 @@ impl AionrsAgentManager {
             confs.retain(|c| c.call_id != call_id);
         }
 
-        let value = data.get("value").and_then(|v| v.as_str()).unwrap_or("cancel");
-
-        let is_cancel = value == "cancel";
+        let value = data.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        let scope = aionrs_grant_scope(&data, always_allow);
 
         debug!(
             conversation_id = %self.runtime.conversation_id(),
             call_id,
             value,
             always_allow,
+            granted = scope.is_some(),
             "Aionrs confirm"
         );
 
-        if is_cancel {
-            self.approval_manager.resolve(
+        match scope {
+            Some(scope) => self.approval_manager.approve(call_id, scope),
+            None => self.approval_manager.resolve(
                 call_id,
                 ToolApprovalResult::Denied {
                     reason: "User denied the tool request".into(),
                 },
-            );
-        } else {
-            let scope = if always_allow {
-                ApprovalScope::Always
-            } else {
-                ApprovalScope::Once
-            };
-            self.approval_manager.approve(call_id, scope);
+            ),
         }
         Ok(())
     }

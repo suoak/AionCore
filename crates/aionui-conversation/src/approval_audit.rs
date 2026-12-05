@@ -128,26 +128,59 @@ pub(crate) fn picked_option_id(data: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Translate the native aionrs one-shot choice to the shared decision vocabulary.
-/// Match only a live, advertised choice. A one-shot reply cannot grant "always".
+/// Translate a native aionrs choice to the shared decision vocabulary.
+///
+/// aionrs advertises `proceed_once` / `proceed_always` / `cancel`; the shared
+/// resolver speaks `allow` / `allow_always` / `reject`. Returns the shared pick
+/// and whether a grant is remembered ("always").
+///
+/// - `proceed_once` → `allow`, once, even if the client also set the flag.
+/// - `proceed_always` → `allow_always`, always.
+/// - `cancel` → `reject`.
+///
+/// A native grant only counts when it matches an option the live card offered
+/// and the answer is unambiguous (`option_id`, when present, agrees with
+/// `value`). Anything else passes through unchanged, so unknown values still
+/// fail closed in the resolver; the legacy flag only widens an explicit
+/// `allow`, never another pick.
 pub(crate) fn aionrs_confirmation_choice(
     data: &serde_json::Value,
     pending: Option<&aionui_common::Confirmation>,
     always_allow: bool,
 ) -> (Option<String>, bool) {
     const ONCE: &str = "proceed_once";
+    const ALWAYS: &str = "proceed_always";
+    const CANCEL: &str = "cancel";
     let picked = picked_option_id(data);
     let native_value = data.get("value").and_then(serde_json::Value::as_str);
-    if picked.as_deref() != Some(ONCE) && native_value != Some(ONCE) {
-        return (picked, always_allow);
+    let native = [ONCE, ALWAYS, CANCEL]
+        .into_iter()
+        .find(|choice| picked.as_deref() == Some(*choice) || native_value == Some(*choice));
+    let Some(choice) = native else {
+        let always = match picked.as_deref() {
+            Some("allow_always") => true,
+            Some("allow") => always_allow,
+            _ => false,
+        };
+        return (picked, always);
+    };
+    if choice == CANCEL {
+        return (Some("reject".to_owned()), false);
     }
     let offered = pending.is_some_and(|item| {
         item.questions.is_none()
             && item.title.as_deref() != Some("AskUserQuestion")
-            && item.options.iter().any(|option| option.value.as_str() == Some(ONCE))
+            && item.options.iter().any(|option| option.value.as_str() == Some(choice))
     });
-    let valid = offered && picked.as_deref() == Some(ONCE) && native_value == Some(ONCE);
-    (valid.then(|| "allow".to_owned()), false)
+    let consistent = picked.as_deref() == Some(choice) && native_value == Some(choice);
+    if !(offered && consistent) {
+        return (None, false);
+    }
+    if choice == ALWAYS {
+        (Some("allow_always".to_owned()), true)
+    } else {
+        (Some("allow".to_owned()), false)
+    }
 }
 
 pub(crate) fn extract_permission_call_id(kind: &str, payload: &serde_json::Value) -> Option<String> {
@@ -269,8 +302,108 @@ mod tests {
         assert_eq!(aionrs_confirmation_choice(&answer, Some(&pending), true), (None, false));
         assert_eq!(
             aionrs_confirmation_choice(&json!({"value":"cancel"}), Some(&pending), false),
-            (Some("cancel".into()), false)
+            (Some("reject".into()), false)
         );
+    }
+
+    fn aionrs_card() -> aionui_common::Confirmation {
+        let option = |label: &str, value: &str| aionui_common::ConfirmationOption {
+            label: label.into(),
+            value: json!(value),
+            params: None,
+        };
+        aionui_common::Confirmation {
+            id: "request".into(),
+            call_id: "call".into(),
+            title: Some("exec wants to use: ExecCommand".into()),
+            action: Some("ExecCommand".into()),
+            description: String::new(),
+            command_type: Some("exec".into()),
+            options: vec![
+                option("messages.confirmation.yesAllowOnce", "proceed_once"),
+                option("messages.confirmation.yesAllowAlways", "proceed_always"),
+                option("messages.confirmation.no", "cancel"),
+            ],
+            questions: None,
+        }
+    }
+
+    fn outcome_of(pick: &(Option<String>, bool)) -> ApprovalOutcome {
+        aionui_ai_agent::shared_kernel::resolve_approval_outcome(
+            ApprovalPolicy::Ask,
+            pick.0.as_deref(),
+            pick.1,
+            aionui_ai_agent::shared_kernel::ApprovalAskKind::Permission,
+        )
+    }
+
+    #[test]
+    fn aionrs_allow_once_grants_once() {
+        let card = aionrs_card();
+        // What the desktop card sends for "Yes, allow once".
+        let pick = aionrs_confirmation_choice(&json!({"value":"proceed_once"}), Some(&card), false);
+        assert_eq!(pick, (Some("allow".into()), false));
+        assert_eq!(outcome_of(&pick), ApprovalOutcome::AllowedOnce);
+    }
+
+    #[test]
+    fn aionrs_allow_always_grants_and_remembers() {
+        let card = aionrs_card();
+        // Desktop sends the legacy flag too; the native choice alone is enough.
+        for flag in [true, false] {
+            let pick = aionrs_confirmation_choice(&json!({"value":"proceed_always"}), Some(&card), flag);
+            assert_eq!(pick, (Some("allow_always".into()), true));
+            assert_eq!(outcome_of(&pick), ApprovalOutcome::AllowedOnce);
+        }
+    }
+
+    #[test]
+    fn aionrs_cancel_rejects_even_with_the_flag() {
+        let card = aionrs_card();
+        let pick = aionrs_confirmation_choice(&json!({"value":"cancel"}), Some(&card), true);
+        assert_eq!(pick, (Some("reject".into()), false));
+        assert_eq!(outcome_of(&pick), ApprovalOutcome::Rejected);
+    }
+
+    #[test]
+    fn aionrs_unknown_or_unoffered_choices_fail_closed() {
+        let card = aionrs_card();
+        for (answer, flag) in [
+            (json!({"value":"yes"}), true),
+            (json!({"value":"yes"}), false),
+            (json!({"value":""}), true),
+            (json!({}), true),
+            (json!(null), true),
+            (json!({"option_id":"proceed_always","value":"proceed_once"}), true),
+        ] {
+            let pick = aionrs_confirmation_choice(&answer, Some(&card), flag);
+            assert!(!outcome_of(&pick).grants(), "{answer} (flag {flag}) must not grant");
+        }
+        // A native grant the live card did not offer, or with no live card.
+        let mut once_only = aionrs_card();
+        once_only
+            .options
+            .retain(|option| option.value != json!("proceed_always"));
+        let pick = aionrs_confirmation_choice(&json!({"value":"proceed_always"}), Some(&once_only), true);
+        assert!(!outcome_of(&pick).grants());
+        assert_eq!(
+            aionrs_confirmation_choice(&json!({"value":"proceed_always"}), None, true),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn shared_vocabulary_still_works_for_aionrs() {
+        let card = aionrs_card();
+        let allow = aionrs_confirmation_choice(&json!({"value":"allow"}), Some(&card), false);
+        assert_eq!(allow, (Some("allow".into()), false));
+        assert_eq!(outcome_of(&allow), ApprovalOutcome::AllowedOnce);
+        let always = aionrs_confirmation_choice(&json!({"value":"allow_always"}), Some(&card), false);
+        assert_eq!(always, (Some("allow_always".into()), true));
+        assert_eq!(outcome_of(&always), ApprovalOutcome::AllowedOnce);
+        let reject = aionrs_confirmation_choice(&json!("reject"), Some(&card), true);
+        assert_eq!(reject, (Some("reject".into()), false));
+        assert_eq!(outcome_of(&reject), ApprovalOutcome::Rejected);
     }
 
     #[test]
