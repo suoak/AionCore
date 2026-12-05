@@ -1539,3 +1539,45 @@ fn mcp_env_drops_aionui_runtime_vars_but_keeps_team_bridge_env() {
     }
     assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
 }
+
+#[test]
+fn aionrs_grant_scope_maps_native_and_shared_choices() {
+    use aion_protocol::commands::ApprovalScope;
+    let scope = |value: serde_json::Value, flag: bool| aionrs_grant_scope(&value, flag);
+    assert!(matches!(
+        scope(json!({"value":"proceed_once"}), false),
+        Some(ApprovalScope::Once)
+    ));
+    assert!(matches!(
+        scope(json!({"value":"proceed_always"}), false),
+        Some(ApprovalScope::Always)
+    ));
+    assert!(matches!(
+        scope(json!({"value":"allow"}), false),
+        Some(ApprovalScope::Once)
+    ));
+    assert!(matches!(
+        scope(json!({"value":"allow_always"}), false),
+        Some(ApprovalScope::Always)
+    ));
+    assert!(matches!(
+        scope(json!({"value":"allow"}), true),
+        Some(ApprovalScope::Always)
+    ));
+}
+
+#[test]
+fn aionrs_grant_scope_fails_closed() {
+    for (value, flag) in [
+        (json!({"value":"cancel"}), true),
+        (json!({"value":"reject"}), true),
+        (json!({"value":"yes"}), true),
+        (json!({"value":""}), true),
+        (json!({"value": 1}), true),
+        (json!("reject"), true),
+        (json!({}), true),
+        (json!(null), true),
+    ] {
+        assert!(aionrs_grant_scope(&value, flag).is_none(), "{value} must deny");
+    }
+}
