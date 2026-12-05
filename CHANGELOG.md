@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.1](https://github.com/suoak/AionCore/compare/v0.6.0...v0.6.1) (2026-12-05)
+
+
+### Features
+
+* **review:** record and preview verified Office file versions for runs ([#324](https://github.com/suoak/AionCore/issues/324)) ([cc7323e](https://github.com/suoak/AionCore/commit/cc7323ec60d2c450c622fbee26c552d456f0d3b9))
+
+
+### Bug Fixes
+
+* **approvals:** fail closed on unknown aionrs choices and map proceed_always ([#327](https://github.com/suoak/AionCore/issues/327)) ([0e8e094](https://github.com/suoak/AionCore/commit/0e8e0949e5dc89f4637bef5635d0e6a2e9dd91a9))
+* **deps:** clear RUSTSEC-2026-0628/0592 and document 0620 ([#326](https://github.com/suoak/AionCore/issues/326)) ([18ac681](https://github.com/suoak/AionCore/commit/18ac68172a6009d258b421dfdc984924d8f12586))
+* **recovery:** aionrs attach/allow-once, ACP permission options, unknown tool outcomes ([#325](https://github.com/suoak/AionCore/issues/325)) ([c9679f2](https://github.com/suoak/AionCore/commit/c9679f2667c1b79c484e6e8b0276bd562264c4c7))
+
+
+### Performance Improvements
+
+* **db:** seek SQLite conversation history by cursor tuple ([#322](https://github.com/suoak/AionCore/issues/322)) ([bbdf77a](https://github.com/suoak/AionCore/commit/bbdf77ab7a57e8f9fa4fb5dff5cfeebf162e3d19))
+
 ## [0.6.0](https://github.com/suoak/AionCore/compare/v0.5.1...v0.6.0) (2026-11-21)
 
 ### Behavior Changes
