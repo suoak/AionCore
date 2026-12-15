@@ -497,7 +497,7 @@ impl ConversationTurnOrchestrator {
         let runtime_state = self.service.runtime_state();
         let allowed_skill_names = input.build_options.context.skills.clone();
         let first_turn_msg_id = ConversationService::mint_msg_id();
-        let initial_send = SendMessageData {
+        let original_send = SendMessageData {
             content: input.content,
             msg_id: first_turn_msg_id.clone(),
             turn_id: Some(turn_id.clone()),
@@ -505,6 +505,22 @@ impl ConversationTurnOrchestrator {
             attachments: input.attachments,
             inject_skills: input.inject_skills,
         };
+        let compact_msg_id = ConversationService::mint_msg_id();
+        let compact_send = SendMessageData {
+            content: "/compact".to_owned(),
+            msg_id: compact_msg_id.clone(),
+            turn_id: Some(turn_id.clone()),
+            files: vec![],
+            attachments: vec![],
+            inject_skills: vec![],
+        };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RecoveryPhase {
+            Original,
+            Compacting,
+            ReplayingAfterCompact,
+        }
+        let mut recovery_phase = RecoveryPhase::Original;
         let mut replayed = false;
         let superseding_tips = SupersedingTipTotals::default();
         let mut replay_started_at = None;
@@ -517,6 +533,12 @@ impl ConversationTurnOrchestrator {
 
         let final_status = loop {
             let attempt_number = if replayed { 2 } else { 1 };
+            let (attempt_send, attempt_msg_id) = match recovery_phase {
+                RecoveryPhase::Compacting => (compact_send.clone(), compact_msg_id.clone()),
+                RecoveryPhase::Original | RecoveryPhase::ReplayingAfterCompact => {
+                    (original_send.clone(), first_turn_msg_id.clone())
+                }
+            };
             let attempt_result = match self
                 .run_attempt(TurnAttemptInput {
                     conv_id: conv_id.clone(),
@@ -524,8 +546,8 @@ impl ConversationTurnOrchestrator {
                     user_id: input.user_id.clone(),
                     build_options: input.build_options.clone(),
                     stored_workspace: input.stored_workspace.clone(),
-                    send: initial_send.clone(),
-                    msg_id: first_turn_msg_id.clone(),
+                    send: attempt_send,
+                    msg_id: attempt_msg_id,
                     allowed_skill_names: allowed_skill_names.clone(),
                     required_runtime_mode: input.required_runtime_mode.clone(),
                     continuation_count: 0,
@@ -548,6 +570,18 @@ impl ConversationTurnOrchestrator {
 
             let lifecycle = runtime_state.lifecycle_for(&conv_id);
             if !attempt_result.outcome.terminal.is_error() {
+                if recovery_phase == RecoveryPhase::Compacting {
+                    info!(
+                        conversation_id = %conv_id,
+                        turn_id = %turn_id,
+                        attempt = attempt_number,
+                        "conversation turn context compact completed; replaying original content"
+                    );
+                    recovery_phase = RecoveryPhase::ReplayingAfterCompact;
+                    replayed = true;
+                    replay_started_at = Some(now_ms());
+                    continue;
+                }
                 final_error_message = None;
                 final_assistant_output = attempt_result.outcome.assistant_output.clone();
                 if replayed {
@@ -577,16 +611,35 @@ impl ConversationTurnOrchestrator {
 
             let mut recovery_outcome = attempt_result.outcome.clone();
             recovery_outcome.attempt = attempt_result.summary.clone();
+            // Compact and post-compact replay both count as recovery already used,
+            // so a second ContextTooLarge cannot loop forever.
+            let recovery_already_used = !matches!(recovery_phase, RecoveryPhase::Original) || replayed;
             let decision = TurnRecoveryPolicy::decide(
                 attempt_result.agent_type,
                 attempt_result.backend.as_deref(),
                 attempt_result.session_lifetime,
                 &recovery_outcome,
                 lifecycle,
-                replayed,
+                recovery_already_used,
             );
 
             match decision {
+                TurnRecoveryDecision::CompactThenReplayOnce { reason } => {
+                    info!(
+                        conversation_id = %conv_id,
+                        turn_id = %turn_id,
+                        attempt = attempt_number,
+                        backend = attempt_result.backend.as_deref().unwrap_or("unknown"),
+                        error_code = ?attempt_result.outcome.terminal.code(),
+                        ?reason,
+                        "conversation turn context overflow; starting /compact then replay"
+                    );
+                    // Keep the same ACP session so /compact can shrink live history.
+                    // Do not evict before compact — eviction would open a fresh
+                    // session and lose the oversized transcript we need to compress.
+                    recovery_phase = RecoveryPhase::Compacting;
+                    continue;
+                }
                 TurnRecoveryDecision::AutoReplayOnce { reason, .. } => {
                     replay_started_at = Some(now_ms());
                     info!(

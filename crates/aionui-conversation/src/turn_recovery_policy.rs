@@ -19,6 +19,13 @@ pub enum TurnRecoveryDecision {
         safe_to_auto_replay: bool,
         session_recovery_signal: Option<SessionRecoverySignal>,
     },
+    /// Provider rejected the turn because the prompt exceeded the model context
+    /// window. Compact the session once, then replay the original user content.
+    /// Distinct from `AutoReplayOnce`: context overflow is not retryable by
+    /// itself, and replaying without compacting would fail again immediately.
+    CompactThenReplayOnce {
+        reason: AgentKillReason,
+    },
 }
 
 pub struct TurnRecoveryPolicy;
@@ -38,6 +45,19 @@ impl TurnRecoveryPolicy {
         let session_recovery_signal = classify_session_recovery_signal(outcome);
 
         let decision = if lifecycle == RuntimeLifecycleState::Active
+            && outcome.terminal.is_error()
+            && !already_replayed
+            && error_code == Some(AgentErrorCode::UserLlmProviderContextTooLarge)
+            && matches!(agent_type, AgentType::Acp | AgentType::Aionrs | AgentType::Antigravity)
+        {
+            // Context overflow cannot be fixed by replaying the same prompt.
+            // Ask the orchestrator to run a native `/compact` (or equivalent)
+            // once, then replay. Applies to Codex too: compact is safe and
+            // required; the Codex AutoReplay fail-closed rule does not apply.
+            TurnRecoveryDecision::CompactThenReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+            }
+        } else if lifecycle == RuntimeLifecycleState::Active
             && agent_type == AgentType::Acp
             // A Codex turn may already have performed a mutation before its
             // app-server connection fails, even when no visible output or tool
@@ -437,5 +457,83 @@ mod tests {
         );
 
         assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+
+    #[test]
+    fn context_too_large_requests_compact_then_replay_even_when_not_retryable() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Acp,
+            Some("codex"),
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(
+            decision,
+            TurnRecoveryDecision::CompactThenReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+            }
+        );
+    }
+
+    #[test]
+    fn context_too_large_does_not_compact_twice() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Acp,
+            Some("claude"),
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            true,
+        );
+
+        assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+    #[test]
+    fn context_too_large_requests_compact_for_aionrs() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Aionrs,
+            None,
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(
+            decision,
+            TurnRecoveryDecision::CompactThenReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+            }
+        );
     }
 }
