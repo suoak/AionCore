@@ -632,7 +632,7 @@ impl ConversationTurnOrchestrator {
                         backend = attempt_result.backend.as_deref().unwrap_or("unknown"),
                         error_code = ?attempt_result.outcome.terminal.code(),
                         ?reason,
-                        "conversation turn context overflow; starting /compact then replay"
+                        "conversation turn context overflow; starting /compact then replay (codex/claude only)"
                     );
                     // Keep the same ACP session so /compact can shrink live history.
                     // Do not evict before compact — eviction would open a fresh

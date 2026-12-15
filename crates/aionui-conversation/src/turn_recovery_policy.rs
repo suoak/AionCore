@@ -48,12 +48,13 @@ impl TurnRecoveryPolicy {
             && outcome.terminal.is_error()
             && !already_replayed
             && error_code == Some(AgentErrorCode::UserLlmProviderContextTooLarge)
-            && matches!(agent_type, AgentType::Acp | AgentType::Aionrs | AgentType::Antigravity)
+            && backend_supports_slash_compact(agent_type, backend)
         {
             // Context overflow cannot be fixed by replaying the same prompt.
-            // Ask the orchestrator to run a native `/compact` (or equivalent)
-            // once, then replay. Applies to Codex too: compact is safe and
-            // required; the Codex AutoReplay fail-closed rule does not apply.
+            // Only backends with a real compact mechanism (Codex thread/compact/start,
+            // Claude CLI /compact → compact_boundary) get CompactThenReplayOnce.
+            // Aionrs / Antigravity / unknown ACP would treat literal "/compact" as
+            // ordinary text, "succeed", then replay the same overflowing prompt.
             TurnRecoveryDecision::CompactThenReplayOnce {
                 reason: AgentKillReason::AgentErrorRecovery,
             }
@@ -136,6 +137,20 @@ fn is_provider_turn_error(error_code: Option<AgentErrorCode>, outcome: &RelayOut
                 | AgentErrorCode::UserLlmProviderGatewayError
         )
     )
+}
+
+/// Backends where sending the literal text `/compact` actually shrinks context.
+/// Codex routes it to `thread/compact/start`; Claude's CLI runs a manual
+/// compaction (`compact_boundary` with `trigger: manual`). Other agents would
+/// treat the string as a normal user message.
+fn backend_supports_slash_compact(agent_type: AgentType, backend: Option<&str>) -> bool {
+    if agent_type != AgentType::Acp {
+        return false;
+    }
+    match backend.map(|value| value.to_ascii_lowercase()).as_deref() {
+        Some("codex") | Some("claude") | Some("claude-code") | Some("claude_code") => true,
+        _ => false,
+    }
 }
 
 fn classify_session_recovery_signal(outcome: &RelayOutcome) -> Option<SessionRecoverySignal> {
@@ -510,7 +525,7 @@ mod tests {
         assert_eq!(decision, TurnRecoveryDecision::None);
     }
     #[test]
-    fn context_too_large_requests_compact_for_aionrs() {
+    fn context_too_large_does_not_compact_for_aionrs_without_slash_compact() {
         let outcome = RelayOutcome {
             terminal: RelayTerminal::Error {
                 code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
@@ -523,6 +538,52 @@ mod tests {
         let decision = TurnRecoveryPolicy::decide(
             AgentType::Aionrs,
             None,
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+
+    #[test]
+    fn context_too_large_does_not_compact_for_unknown_acp_backend() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Acp,
+            Some("mystery-agent"),
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+
+    #[test]
+    fn context_too_large_requests_compact_for_claude() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Acp,
+            Some("claude"),
             SessionLifetime::Persistent,
             &outcome,
             RuntimeLifecycleState::Active,

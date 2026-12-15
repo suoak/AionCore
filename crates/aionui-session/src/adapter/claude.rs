@@ -761,8 +761,15 @@ impl ClaudeAdapter {
             "cancelled" | "aborted_streaming" | "aborted_tools" => TurnOutcome::Cancelled {
                 reason: CancelReason::UserCancel,
             },
-            "max_tokens" | "prompt_too_long" => TurnOutcome::Completed {
+            "max_tokens" => TurnOutcome::Completed {
                 stop_reason: StopReason::Truncated(TruncationKind::MaxTokens),
+            },
+            // Context overflow is NOT ordinary output truncation. Map it to
+            // ContextWindow so the session→stream bridge can surface
+            // UserLlmProviderContextTooLarge and trigger compact-then-replay.
+            // max_tokens stays MaxTokens (model hit its output cap).
+            "prompt_too_long" => TurnOutcome::Completed {
+                stop_reason: StopReason::Truncated(TruncationKind::ContextWindow),
             },
             "max_turns" => TurnOutcome::Completed {
                 stop_reason: StopReason::Truncated(TruncationKind::MaxTurns),
@@ -2072,6 +2079,15 @@ mod tests {
                 stop_reason: StopReason::Truncated(TruncationKind::MaxTokens)
             },
             "max_tokens → Truncated(MaxTokens)"
+        );
+        assert_eq!(
+            outcome_of(
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"","terminal_reason":"prompt_too_long"}"#
+            ),
+            TurnOutcome::Completed {
+                stop_reason: StopReason::Truncated(TruncationKind::ContextWindow)
+            },
+            "prompt_too_long → Truncated(ContextWindow), not MaxTokens"
         );
         assert_eq!(
             outcome_of(

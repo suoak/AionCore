@@ -6908,6 +6908,119 @@ async fn send_message_keeps_acp_task_after_normal_finish() {
 }
 
 #[tokio::test]
+async fn context_overflow_compacts_then_replays_original_content_for_claude() {
+    let (svc, _broadcaster, repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("claude"))
+        .await
+        .unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![
+            vec![overflow.clone()],
+            vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
+            vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+        ],
+    ));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "leader wake: coordinate the squad".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        vec![
+            "leader wake: coordinate the squad".to_owned(),
+            "/compact".to_owned(),
+            "leader wake: coordinate the squad".to_owned(),
+        ],
+        "overflow must compact once then replay the original content"
+    );
+
+    // Internal /compact must not appear as a persisted user bubble.
+    let messages = repo
+        .list_messages_page(
+            "user_1",
+            &conv.id,
+            &MessagePageParams {
+                limit: 50,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap()
+        .items;
+    let user_texts: Vec<String> = messages
+        .iter()
+        .filter(|message| message.position.as_deref() == Some("right"))
+        .filter_map(|message| {
+            let content: serde_json::Value = serde_json::from_str(&message.content).ok()?;
+            content
+                .get("content")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        user_texts.iter().any(|text| text.contains("leader wake")),
+        "original user content should remain visible, got {user_texts:?}"
+    );
+    assert!(
+        user_texts.iter().all(|text| text.trim() != "/compact"),
+        "recovery /compact must not pollute the visible transcript, got {user_texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn context_overflow_does_not_loop_when_replay_still_overflows() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("claude"))
+        .await
+        .unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![
+            vec![overflow.clone()],
+            vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
+            vec![overflow],                                             // replay still overflows
+        ],
+    ));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "still too big after compact".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        vec![
+            "still too big after compact".to_owned(),
+            "/compact".to_owned(),
+            "still too big after compact".to_owned(),
+        ],
+        "must compact at most once then fail closed"
+    );
+}
+
+#[tokio::test]
 async fn send_message_does_not_evict_non_acp_task_after_terminal_error() {
     let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
     let task_mgr = Arc::new(MockTaskManager::new());
