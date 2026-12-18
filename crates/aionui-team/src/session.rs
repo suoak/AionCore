@@ -2098,12 +2098,14 @@ impl TeamSession {
         // Capture the owning batch before reading so the caller can prove a later
         // `observe_agent_messages` still refers to the turn these rows were read in.
         let batch_id = self.work_coordinator.active_batch_id(slot_id);
+        let deferred = self.work_coordinator.deferred_wake_message_ids(slot_id);
         let messages = self
             .mailbox
             .peek_unread(&self.team.id, slot_id)
             .await?
             .into_iter()
             .filter(|message| message.from_agent_id != slot_id)
+            .filter(|message| !deferred.contains(&message.id))
             .collect();
         Ok(AgentInboxPeek { messages, batch_id })
     }
@@ -4813,6 +4815,64 @@ mod tests {
             panic!("deferred message must follow");
         };
         assert_eq!(batch.mailbox_message_ids, vec![second.id]);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn deferred_leader_wake_messages_are_hidden_from_inbox_reads_until_claimed_again() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        let total = crate::prompts::MAX_LEADER_WAKE_MESSAGES + 3;
+        let ids = write_lead_messages(&session, total, MailboxMessageType::Message, |i| format!("report-{i}")).await;
+        register_test_event_loop(&session, "lead-1");
+
+        let PrepareBatchResult::Execute { batch, .. } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("queued member reports must be claimable");
+        };
+        assert_eq!(
+            batch.mailbox_message_ids,
+            ids[..crate::prompts::MAX_LEADER_WAKE_MESSAGES]
+        );
+
+        let visible = session
+            .peek_agent_messages("lead-1")
+            .await
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            ids[..crate::prompts::MAX_LEADER_WAKE_MESSAGES],
+            "deferred rows must stay hidden from team_read_messages during the bounded wake"
+        );
+        assert_eq!(
+            unread_ids(&session, "lead-1").await,
+            ids,
+            "hiding deferred rows from reads must not mark them read"
+        );
+
+        complete_and_ack(&session, &batch).await;
+        let PrepareBatchResult::Execute { batch, .. } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("deferred rows must be delivered by the next wake");
+        };
+        assert_eq!(
+            batch.mailbox_message_ids,
+            ids[crate::prompts::MAX_LEADER_WAKE_MESSAGES..]
+        );
+        let visible = session
+            .peek_agent_messages("lead-1")
+            .await
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible, batch.mailbox_message_ids,
+            "rows claimed by the next wake are readable again"
+        );
         session.stop();
     }
 

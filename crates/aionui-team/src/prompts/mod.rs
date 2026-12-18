@@ -145,7 +145,7 @@ pub(crate) fn leader_wake_keep_count(claimed_unread: &[MailboxMessage]) -> usize
 pub(crate) fn render_deferred_wake_messages_note(deferred_count: usize) -> String {
     format!(
         "{deferred_count} more unread team message(s) were deferred from this wake to keep it bounded. \
-They stay unread and will be delivered in a later wake; call `team_read_messages` to read them now.\n\n"
+They stay unread and will be delivered in a later wake. Do not pull them into this turn with `team_read_messages`.\n\n"
     )
 }
 pub fn build_wake_payload(
