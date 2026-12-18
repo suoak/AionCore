@@ -397,7 +397,7 @@ impl TeamSession {
         );
 
         match self.work_coordinator.next(slot_id) {
-            ReconcileDecision::Claim(batch) => {
+            ReconcileDecision::Claim(mut batch) => {
                 let claimed_rows = match self
                     .mailbox
                     .peek_unread_by_ids(&self.team.id, slot_id, &batch.mailbox_message_ids)
@@ -413,7 +413,7 @@ impl TeamSession {
                     .into_iter()
                     .map(|message| (message.id.clone(), message))
                     .collect::<std::collections::HashMap<_, _>>();
-                let claimed_unread = batch
+                let mut claimed_unread = batch
                     .mailbox_message_ids
                     .iter()
                     .filter_map(|message_id| claimed_by_id.remove(message_id))
@@ -432,6 +432,21 @@ impl TeamSession {
                     return Err(TeamError::InvalidRequest(
                         "claimed team mailbox messages are no longer unread".into(),
                     ));
+                }
+                // Leader wake fan-in bound: deliver only a bounded prefix of the
+                // claimed messages and return the rest to the queue (still
+                // unread) so the next drain delivers them in a later wake.
+                // Slash-command batches are sent bare and always hold one row.
+                let mut deferred_count = 0usize;
+                if agent.role == TeammateRole::Lead && !batch.is_command {
+                    let keep = crate::prompts::leader_wake_keep_count(&claimed_unread);
+                    if keep < claimed_unread.len()
+                        && let Some(updated) = self.work_coordinator.defer_batch_tail(&batch, keep)
+                    {
+                        deferred_count = claimed_unread.len() - keep;
+                        claimed_unread.truncate(keep);
+                        batch = updated;
+                    }
                 }
                 let tasks = match self.scheduler.list_tasks().await {
                     Ok(tasks) => tasks,
@@ -462,7 +477,10 @@ impl TeamSession {
                         .unwrap_or_default();
                     (command, false)
                 } else {
-                    let wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
+                    let mut wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
+                    if deferred_count > 0 {
+                        wake_body.push_str(&crate::prompts::render_deferred_wake_messages_note(deferred_count));
+                    }
                     let needs_role_prompt = self.scheduler.take_needs_role_prompt(slot_id).await;
                     let first_message = if needs_role_prompt {
                         let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
@@ -4655,6 +4673,177 @@ mod tests {
             "team.agentSpawned must not be emitted when guard rejects the caller; saw {:?}",
             recorder.names()
         );
+        session.stop();
+    }
+
+    async fn write_lead_messages(
+        session: &Arc<TeamSession>,
+        count: usize,
+        msg_type: MailboxMessageType,
+        body: impl Fn(usize) -> String,
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        for index in 0..count {
+            let message = session
+                .mailbox
+                .write("t1", "lead-1", "worker-1", msg_type, &body(index), None)
+                .await
+                .unwrap();
+            ids.push(message.id);
+        }
+        ids
+    }
+
+    async fn complete_and_ack(session: &Arc<TeamSession>, batch: &WorkBatch) {
+        let completion = session.work_coordinator().complete_batch_with_ack(batch);
+        assert_eq!(completion.commit_result, CommitResult::Committed);
+        session
+            .mailbox
+            .mark_read_batch("t1", &completion.ack_message_ids)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn leader_wake_fan_in_is_bounded_by_message_count_and_deferred_rows_follow_in_order() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        let total = crate::prompts::MAX_LEADER_WAKE_MESSAGES + 5;
+        let ids = write_lead_messages(&session, total, MailboxMessageType::Message, |i| format!("report-{i}")).await;
+        register_test_event_loop(&session, "lead-1");
+
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("queued member reports must be claimable");
+        };
+        assert_eq!(
+            batch.mailbox_message_ids,
+            ids[..crate::prompts::MAX_LEADER_WAKE_MESSAGES],
+            "a leader wake delivers at most MAX_LEADER_WAKE_MESSAGES rows"
+        );
+        assert_eq!(input.unread.len(), crate::prompts::MAX_LEADER_WAKE_MESSAGES);
+        assert!(input.first_message.contains("report-0"));
+        assert!(
+            !input
+                .first_message
+                .contains(&format!("report-{}", crate::prompts::MAX_LEADER_WAKE_MESSAGES)),
+            "deferred rows must not be rendered in this wake"
+        );
+        assert!(
+            input
+                .first_message
+                .contains("5 more unread team message(s) were deferred")
+        );
+        assert!(input.first_message.contains("team_read_messages"));
+        let active = session
+            .work_coordinator
+            .slot_snapshot("lead-1")
+            .unwrap()
+            .active_batch
+            .unwrap();
+        assert_eq!(active.mailbox_message_ids, batch.mailbox_message_ids);
+
+        complete_and_ack(&session, &batch).await;
+        assert_eq!(
+            unread_ids(&session, "lead-1").await,
+            ids[crate::prompts::MAX_LEADER_WAKE_MESSAGES..],
+            "deferred rows stay unread after the bounded wake completes"
+        );
+
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("deferred rows must be delivered by the next wake");
+        };
+        assert_eq!(
+            batch.mailbox_message_ids,
+            ids[crate::prompts::MAX_LEADER_WAKE_MESSAGES..]
+        );
+        assert!(input.first_message.contains(&format!("report-{}", total - 1)));
+        assert!(!input.first_message.contains("deferred"));
+        complete_and_ack(&session, &batch).await;
+        assert!(unread_ids(&session, "lead-1").await.is_empty());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn leader_wake_fan_in_is_bounded_by_total_chars() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        // Each idle notification is well under any per-message cap, but together
+        // they exceed the per-wake character budget.
+        let body_chars = 1_500;
+        let ids = write_lead_messages(&session, 12, MailboxMessageType::IdleNotification, |i| {
+            format!("{i}{}", "x".repeat(body_chars - 1))
+        })
+        .await;
+        register_test_event_loop(&session, "lead-1");
+
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("queued idle notifications must be claimable");
+        };
+        let expected_keep = crate::prompts::MAX_LEADER_WAKE_MESSAGE_CHARS / body_chars;
+        assert_eq!(batch.mailbox_message_ids, ids[..expected_keep]);
+        assert_eq!(input.unread.len(), expected_keep);
+        complete_and_ack(&session, &batch).await;
+        assert_eq!(unread_ids(&session, "lead-1").await, ids[expected_keep..]);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn leader_wake_keeps_a_single_oversized_message_so_it_still_makes_progress() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        let huge = "y".repeat(crate::prompts::MAX_LEADER_WAKE_MESSAGE_CHARS * 2);
+        let first = session
+            .mailbox
+            .write("t1", "lead-1", "worker-1", MailboxMessageType::Message, &huge, None)
+            .await
+            .unwrap();
+        let second = session
+            .mailbox
+            .write("t1", "lead-1", "worker-1", MailboxMessageType::Message, "after", None)
+            .await
+            .unwrap();
+        register_test_event_loop(&session, "lead-1");
+
+        let PrepareBatchResult::Execute { batch, .. } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("queued messages must be claimable");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![first.id]);
+        complete_and_ack(&session, &batch).await;
+        let PrepareBatchResult::Execute { batch, .. } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("deferred message must follow");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![second.id]);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn teammate_wake_fan_in_is_not_bounded() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        let total = crate::prompts::MAX_LEADER_WAKE_MESSAGES + 5;
+        let mut ids = Vec::new();
+        for index in 0..total {
+            let message = session
+                .mailbox
+                .write(
+                    "t1",
+                    "worker-1",
+                    "lead-1",
+                    MailboxMessageType::Message,
+                    &format!("task-{index}"),
+                    None,
+                )
+                .await
+                .unwrap();
+            ids.push(message.id);
+        }
+        register_test_event_loop(&session, "worker-1");
+
+        let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch("worker-1").await.unwrap() else {
+            panic!("queued messages must be claimable");
+        };
+        assert_eq!(batch.mailbox_message_ids, ids);
+        assert!(!input.first_message.contains("deferred"));
         session.stop();
     }
 }

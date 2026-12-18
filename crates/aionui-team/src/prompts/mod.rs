@@ -110,6 +110,44 @@ pub fn build_teammate_prompt_for_transport(
     })
 }
 
+/// Leader wake fan-in bound. A leader batch otherwise claims every queued
+/// message of the selected priority lane, so many member reports or
+/// notifications that arrived while the leader was busy land in one prompt.
+/// These caps bound how many of them (and how much text) one leader wake
+/// delivers; the rest are deferred to the next wake, still unread.
+pub(crate) const MAX_LEADER_WAKE_MESSAGES: usize = 10;
+pub(crate) const MAX_LEADER_WAKE_MESSAGE_CHARS: usize = 12_000;
+
+/// Number of leading messages a leader wake should deliver from
+/// `claimed_unread` (FIFO order). Always at least one, so a single oversized
+/// message still makes progress. The budget counts each body's characters plus
+/// its summary, matching what `build_wake_payload` renders.
+pub(crate) fn leader_wake_keep_count(claimed_unread: &[MailboxMessage]) -> usize {
+    let mut used_chars = 0usize;
+    let mut keep = 0usize;
+    for message in claimed_unread {
+        let cost = message.content.trim().chars().count()
+            + message
+                .summary
+                .as_deref()
+                .map_or(0, |summary| summary.trim().chars().count());
+        if keep > 0 && (keep >= MAX_LEADER_WAKE_MESSAGES || used_chars + cost > MAX_LEADER_WAKE_MESSAGE_CHARS) {
+            break;
+        }
+        used_chars += cost;
+        keep += 1;
+    }
+    keep
+}
+
+/// Note appended to a bounded leader wake so the leader knows more unread
+/// messages exist and can read them with `team_read_messages`.
+pub(crate) fn render_deferred_wake_messages_note(deferred_count: usize) -> String {
+    format!(
+        "{deferred_count} more unread team message(s) were deferred from this wake to keep it bounded. \
+They stay unread and will be delivered in a later wake; call `team_read_messages` to read them now.\n\n"
+    )
+}
 pub fn build_wake_payload(
     agent: &TeamAgent,
     tasks: &[TeamTask],
@@ -467,5 +505,39 @@ mod tests {
         let task = make_task("short", "Short ID Task", TaskStatus::Pending);
         let payload = build_wake_payload(&agent, &[task], &[], &roster(&["lead-1", "worker-1"]));
         assert!(payload.contains("short…"));
+    }
+
+    fn fan_in_message(content: &str, summary: Option<&str>) -> MailboxMessage {
+        let mut message = make_message("w1", content, MailboxMessageType::Message);
+        message.summary = summary.map(str::to_owned);
+        message
+    }
+
+    #[test]
+    fn leader_wake_keep_count_caps_message_count() {
+        let messages = (0..MAX_LEADER_WAKE_MESSAGES + 3)
+            .map(|_| fan_in_message("ok", None))
+            .collect::<Vec<_>>();
+        assert_eq!(leader_wake_keep_count(&messages), MAX_LEADER_WAKE_MESSAGES);
+        assert_eq!(leader_wake_keep_count(&messages[..2]), 2);
+        assert_eq!(leader_wake_keep_count(&[]), 0);
+    }
+
+    #[test]
+    fn leader_wake_keep_count_caps_total_chars_including_summaries() {
+        let half = "x".repeat(MAX_LEADER_WAKE_MESSAGE_CHARS / 2);
+        let messages = vec![
+            fan_in_message(&half, None),
+            fan_in_message(&half, None),
+            fan_in_message("small", Some(&half)),
+        ];
+        assert_eq!(leader_wake_keep_count(&messages), 2);
+    }
+
+    #[test]
+    fn leader_wake_keep_count_always_keeps_the_first_message() {
+        let huge = "x".repeat(MAX_LEADER_WAKE_MESSAGE_CHARS + 1);
+        let messages = vec![fan_in_message(&huge, None), fan_in_message("next", None)];
+        assert_eq!(leader_wake_keep_count(&messages), 1);
     }
 }
