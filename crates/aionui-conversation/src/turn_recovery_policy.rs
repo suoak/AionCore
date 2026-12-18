@@ -141,16 +141,27 @@ fn is_provider_turn_error(error_code: Option<AgentErrorCode>, outcome: &RelayOut
 
 /// Backends where sending the literal text `/compact` actually shrinks context.
 /// Codex routes it to `thread/compact/start`; Claude's CLI runs a manual
-/// compaction (`compact_boundary` with `trigger: manual`). Other agents would
-/// treat the string as a normal user message.
+/// compaction (`compact_boundary` with `trigger: manual`); aionrs executes
+/// `compact` locally. Other ACP agents and Antigravity are not known to.
 fn backend_supports_slash_compact(agent_type: AgentType, backend: Option<&str>) -> bool {
+    // aionrs handles a single text block that is a recognized slash command
+    // locally (AgentEngine::run_with_blocks -> handle_command), and its
+    // compact command runs real summarization (auto::autocompact) and
+    // persists the compacted session. The internal recovery send is the bare
+    // text "/compact" with no files, so it arrives as exactly that one block.
+    if agent_type == AgentType::Aionrs {
+        return true;
+    }
     if agent_type != AgentType::Acp {
         return false;
     }
-    match backend.map(|value| value.to_ascii_lowercase()).as_deref() {
-        Some("codex") | Some("claude") | Some("claude-code") | Some("claude_code") => true,
-        _ => false,
-    }
+    // Codex routes /compact to thread/compact/start; Claude's CLI runs a
+    // manual compaction (compact_boundary with trigger: manual). Other ACP
+    // agents and Antigravity are not known to treat it as compaction.
+    matches!(
+        backend.map(str::to_ascii_lowercase).as_deref(),
+        Some("codex" | "claude" | "claude-code" | "claude_code")
+    )
 }
 
 fn classify_session_recovery_signal(outcome: &RelayOutcome) -> Option<SessionRecoverySignal> {
@@ -525,7 +536,7 @@ mod tests {
         assert_eq!(decision, TurnRecoveryDecision::None);
     }
     #[test]
-    fn context_too_large_does_not_compact_for_aionrs_without_slash_compact() {
+    fn context_too_large_requests_compact_for_aionrs() {
         let outcome = RelayOutcome {
             terminal: RelayTerminal::Error {
                 code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
@@ -544,7 +555,12 @@ mod tests {
             false,
         );
 
-        assert_eq!(decision, TurnRecoveryDecision::None);
+        assert_eq!(
+            decision,
+            TurnRecoveryDecision::CompactThenReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+            }
+        );
     }
 
     #[test]

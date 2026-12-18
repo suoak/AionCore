@@ -6981,6 +6981,46 @@ async fn context_overflow_compacts_then_replays_original_content_for_claude() {
 }
 
 #[tokio::test]
+async fn context_overflow_compacts_then_replays_original_content_for_aionrs() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![
+                vec![overflow],
+                vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
+                vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+            ],
+        )
+        .with_agent_type(AgentType::Aionrs),
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "aionrs leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        vec![
+            "aionrs leader wake".to_owned(),
+            "/compact".to_owned(),
+            "aionrs leader wake".to_owned(),
+        ],
+        "aionrs overflow must compact once then replay the original content"
+    );
+}
+
+#[tokio::test]
 async fn context_overflow_does_not_loop_when_replay_still_overflows() {
     let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
     let task_mgr = Arc::new(MockTaskManager::new());
