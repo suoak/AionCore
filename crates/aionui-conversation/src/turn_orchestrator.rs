@@ -17,7 +17,7 @@ use crate::service::{
 };
 use crate::stream_relay::{RelayOutcome, StreamRelay, SupersedingTipTotals, TurnAttemptSummary};
 use crate::turn_continuation_policy::{ContinuationDecision, TurnContinuationPolicy};
-use crate::turn_recovery_policy::{TurnRecoveryDecision, TurnRecoveryPolicy};
+use crate::turn_recovery_policy::{TurnRecoveryDecision, TurnRecoveryPolicy, backend_supports_slash_compact};
 use aionui_api_types::PromptAttachmentV1;
 use aionui_api_types::{AgentErrorCode, SessionLifetime};
 
@@ -576,9 +576,7 @@ impl ConversationTurnOrchestrator {
                     // returns success) or did nothing ("Context is already
                     // compact"). Replaying then sends the same overflowing
                     // prompt into the same context. Only replay when aionrs
-                    // reported that it actually compacted. Claude and Codex do
-                    // not emit these tips, so their compact turns keep the
-                    // terminal-only check.
+                    // reported that it actually compacted.
                     if attempt_result.agent_type == AgentType::Aionrs {
                         let summary = &attempt_result.summary;
                         let compacted = summary.aionrs_compact_completed
@@ -593,6 +591,34 @@ impl ConversationTurnOrchestrator {
                                 compact_noop = summary.aionrs_compact_noop,
                                 compact_failed = summary.aionrs_compact_failed,
                                 "conversation turn aionrs /compact did not shrink context; not replaying"
+                            );
+                            final_error_message = Some(
+                                "Context compaction did not reduce the conversation context; the original message was not replayed"
+                                    .to_owned(),
+                            );
+                            break ConversationTurnStatus::Failed;
+                        }
+                    } else if backend_supports_slash_compact(
+                        attempt_result.agent_type,
+                        attempt_result.backend.as_deref(),
+                    ) {
+                        // Claude and Codex do not emit the aionrs tips, and a
+                        // clean terminal does not prove they compacted: claude
+                        // answers a failed / rejected / no-op `/compact` (e.g.
+                        // "Error: No messages to compact") with a success
+                        // result, and codex ends an interrupted compaction
+                        // (user interrupt or a stopping PreCompact hook) as
+                        // `interrupted`, which is a plain Finish. Replay only
+                        // when the backend reported a completed compaction
+                        // (claude `compact_boundary`, codex completed
+                        // `contextCompaction` item).
+                        if !attempt_result.summary.backend_compact_completed {
+                            warn!(
+                                conversation_id = %conv_id,
+                                turn_id = %turn_id,
+                                attempt = attempt_number,
+                                backend = attempt_result.backend.as_deref().unwrap_or("unknown"),
+                                "conversation turn compact finished without a completed compaction; not replaying"
                             );
                             final_error_message = Some(
                                 "Context compaction did not reduce the conversation context; the original message was not replayed"

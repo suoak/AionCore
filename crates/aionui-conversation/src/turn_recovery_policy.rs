@@ -145,7 +145,7 @@ fn is_provider_turn_error(error_code: Option<AgentErrorCode>, outcome: &RelayOut
 /// Codex routes it to `thread/compact/start`; Claude's CLI runs a manual
 /// compaction (`compact_boundary` with `trigger: manual`); aionrs executes
 /// `compact` locally. Other ACP agents and Antigravity are not known to.
-fn backend_supports_slash_compact(agent_type: AgentType, backend: Option<&str>) -> bool {
+pub(crate) fn backend_supports_slash_compact(agent_type: AgentType, backend: Option<&str>) -> bool {
     // aionrs handles a single text block that is a recognized slash command
     // locally (AgentEngine::run_with_blocks -> handle_command), and its
     // compact command runs real summarization (auto::autocompact) and

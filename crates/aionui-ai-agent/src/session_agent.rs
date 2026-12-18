@@ -5278,6 +5278,17 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
                 crate::protocol::events::MessageLifecycleData { client_msg_id, phase },
             )]
         }
+        // Compaction-completed markers from the direct-CLI backends: claude's
+        // `compact_boundary` and codex's completed `contextCompaction` item.
+        // Both backends can end a failed / rejected / interrupted `/compact`
+        // turn with a non-error terminal, so the relay needs this positive
+        // proof before replaying. Internal-only; never forwarded.
+        SessionEvent::AdapterSpecific { tag, .. }
+            if tag == aionui_session::CLAUDE_COMPACT_BOUNDARY_TAG
+                || tag == aionui_session::CODEX_CONTEXT_COMPACTION_COMPLETED_TAG =>
+        {
+            vec![AgentStreamEvent::ContextCompacted]
+        }
         // Events with no origin-side counterpart (or purely internal) are dropped.
         // Cancel folds into the Finish emitted by the resulting terminal; Heartbeat,
         // PromptAccepted, Snapshot, Lagged, item lifecycle, subagent/rewound/etc. are
@@ -6384,6 +6395,40 @@ mod build_mapping_tests {
 #[cfg(test)]
 mod translate_tests {
     use super::*;
+
+    #[test]
+    fn compaction_completion_markers_become_context_compacted() {
+        for tag in [
+            aionui_session::CLAUDE_COMPACT_BOUNDARY_TAG,
+            aionui_session::CODEX_CONTEXT_COMPACTION_COMPLETED_TAG,
+        ] {
+            let events = translate_event(
+                SessionEvent::AdapterSpecific {
+                    tag: tag.to_string(),
+                    payload: serde_json::Value::Null,
+                },
+                "conv",
+                false,
+            );
+            assert!(
+                matches!(events.as_slice(), [AgentStreamEvent::ContextCompacted]),
+                "{tag} must become ContextCompacted, got {events:?}"
+            );
+        }
+        // A started (not completed) codex compaction item is not proof.
+        let started = translate_event(
+            SessionEvent::AdapterSpecific {
+                tag: "codex_item:contextCompaction".to_string(),
+                payload: serde_json::Value::Null,
+            },
+            "conv",
+            false,
+        );
+        assert!(
+            started.is_empty(),
+            "started compaction item must not count, got {started:?}"
+        );
+    }
     use crate::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
     use aionui_session::PermissionKind;
 

@@ -6926,7 +6926,10 @@ async fn context_overflow_compacts_then_replays_original_content_for_claude() {
         &conv.id,
         vec![
             vec![overflow.clone()],
-            vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
+            vec![
+                AgentStreamEvent::ContextCompacted,
+                AgentStreamEvent::Finish(FinishEventData::default()),
+            ], // /compact
             vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
         ],
     ));
@@ -7210,7 +7213,7 @@ async fn aionrs_compact_without_completion_evidence_does_not_replay() {
 
 #[tokio::test]
 
-async fn claude_compact_finish_without_aionrs_tip_still_replays() {
+async fn claude_compact_with_completed_compaction_replays() {
     let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
     let task_mgr = Arc::new(MockTaskManager::new());
     let conv = svc
@@ -7226,7 +7229,10 @@ async fn claude_compact_finish_without_aionrs_tip_still_replays() {
         &conv.id,
         vec![
             vec![overflow],
-            vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
+            vec![
+                AgentStreamEvent::ContextCompacted,
+                AgentStreamEvent::Finish(FinishEventData::default()),
+            ], // /compact
             vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
         ],
     ));
@@ -7246,7 +7252,166 @@ async fn claude_compact_finish_without_aionrs_tip_still_replays() {
     assert_eq!(
         scripted_agent.sent_contents(),
         expected,
-        "claude compact success has no aionrs tip and must still replay"
+        "claude compact that reported a completed compaction must replay"
+    );
+}
+
+/// Claude and Codex compact turns that finish without an error terminal and
+/// without a completed-compaction signal: a claude `/compact` that failed or
+/// did nothing ("Error: No messages to compact", answered with a success
+/// result), or a codex compaction that was interrupted.
+async fn assert_compact_without_completion_does_not_replay(backend: &str, compact_events: Vec<AgentStreamEvent>) {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc
+        .create("user_1", make_create_req_with_backend(backend))
+        .await
+        .unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![
+            vec![overflow],
+            compact_events,                                             // /compact
+            vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+        ],
+    ));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        vec!["leader wake".to_owned(), "/compact".to_owned()],
+        "{backend} compact that finished without a completed compaction must not replay"
+    );
+}
+
+#[tokio::test]
+async fn claude_compact_rejected_with_success_result_does_not_replay() {
+    // Live claude 2.1.353: `/compact` on a conversation with nothing to compact
+    // streams assistant text "Error: No messages to compact" and then
+    // `result{subtype:"success", is_error:false}` — no `compact_boundary`.
+    assert_compact_without_completion_does_not_replay(
+        "claude",
+        vec![
+            AgentStreamEvent::Text(TextEventData {
+                content: "Error: No messages to compact".into(),
+            }),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn claude_compact_finish_without_boundary_does_not_replay() {
+    assert_compact_without_completion_does_not_replay(
+        "claude",
+        vec![AgentStreamEvent::Finish(FinishEventData::default())],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_compact_interrupted_does_not_replay() {
+    // Codex reports an interrupted compaction as `turn/completed{status:
+    // "interrupted"}`, which the bridge turns into a plain Finish.
+    assert_compact_without_completion_does_not_replay(
+        "codex",
+        vec![AgentStreamEvent::Finish(FinishEventData::default())],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_compact_with_completed_compaction_replays() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("codex"))
+        .await
+        .unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![
+            vec![overflow],
+            vec![
+                AgentStreamEvent::ContextCompacted,
+                AgentStreamEvent::Finish(FinishEventData::default()),
+            ], // /compact
+            vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+        ],
+    ));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        vec![
+            "leader wake".to_owned(),
+            "/compact".to_owned(),
+            "leader wake".to_owned(),
+        ],
+        "codex compact that reported a completed compaction must replay"
+    );
+}
+
+#[tokio::test]
+async fn codex_compact_failure_terminal_does_not_replay() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("codex"))
+        .await
+        .unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![
+            vec![overflow],
+            // codex `turn/completed{status:"failed"}` for a failed compaction.
+            vec![AgentStreamEvent::Error(ErrorEventData::legacy(
+                "Error running remote compact task: unexpected status 401 Unauthorized",
+                None,
+            ))],
+            vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+        ],
+    ));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        vec!["leader wake".to_owned(), "/compact".to_owned()],
+        "a codex compact that ends with an error terminal must not replay"
     );
 }
 
@@ -7267,8 +7432,11 @@ async fn context_overflow_does_not_loop_when_replay_still_overflows() {
         &conv.id,
         vec![
             vec![overflow.clone()],
-            vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
-            vec![overflow],                                             // replay still overflows
+            vec![
+                AgentStreamEvent::ContextCompacted,
+                AgentStreamEvent::Finish(FinishEventData::default()),
+            ], // /compact
+            vec![overflow], // replay still overflows
         ],
     ));
     task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));

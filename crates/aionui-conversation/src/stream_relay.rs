@@ -121,6 +121,13 @@ pub struct TurnAttemptSummary {
     /// emits it when its compact command fails, then still finishes the turn
     /// normally, so the terminal alone can read as success if this event is lost.
     pub aionrs_compact_failed: bool,
+    /// Claude or Codex reported that a compaction completed during this attempt
+    /// (claude `compact_boundary`, codex completed `contextCompaction` item),
+    /// delivered as the internal `ContextCompacted` stream signal. Both backends
+    /// can finish a failed, rejected or interrupted `/compact` turn without an
+    /// error terminal, so the orchestrator replays their compact turns only
+    /// when this is set.
+    pub backend_compact_completed: bool,
 }
 
 impl TurnAttemptSummary {
@@ -140,6 +147,7 @@ impl TurnAttemptSummary {
         self.aionrs_compact_completed |= other.aionrs_compact_completed;
         self.aionrs_compact_noop |= other.aionrs_compact_noop;
         self.aionrs_compact_failed |= other.aionrs_compact_failed;
+        self.backend_compact_completed |= other.backend_compact_completed;
     }
 }
 
@@ -863,6 +871,13 @@ impl StreamRelay {
                             // turns; inside a turn it is pure bookkeeping. Never
                             // forwarded to the WebSocket.
                         }
+                        AgentStreamEvent::ContextCompacted => {
+                            // Internal-only proof that claude / codex completed a
+                            // compaction in this attempt (see
+                            // TurnAttemptSummary::backend_compact_completed).
+                            // Never forwarded to the WebSocket, never persisted.
+                            attempt.backend_compact_completed = true;
+                        }
                         // Agent session titles. The BackgroundStreamWatcher is the
                         // between-turns consumer, but while it lends its receiver to
                         // an orphan-turn relay THIS relay is the only consumer — live
@@ -1270,6 +1285,7 @@ impl StreamRelay {
             AgentStreamEvent::WorkflowProgress(_) => "WorkflowProgress",
             AgentStreamEvent::AcpDialectSignal(_) => "AcpDialectSignal",
             AgentStreamEvent::MessageLifecycle(_) => "MessageLifecycle",
+            AgentStreamEvent::ContextCompacted => "ContextCompacted",
         }
     }
 

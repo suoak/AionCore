@@ -3561,6 +3561,11 @@ fn command_execution_display_name(item: &Value) -> String {
 /// A1 CORE: match the item's `type` STRING with a fallthrough. The closed codex
 /// ThreadItem enum is NEVER constructed in our code, so an unknown future `type`
 /// becomes `AdapterSpecific` instead of a deserialization panic.
+/// `AdapterSpecific` tag for a codex `item/completed` whose item type is
+/// `contextCompaction`: proof that a compaction was installed. Mapped to the
+/// internal `ContextCompacted` stream signal.
+pub const CODEX_CONTEXT_COMPACTION_COMPLETED_TAG: &str = "codex_context_compaction_completed";
+
 fn map_item(params: &Value, completed: bool) -> Vec<SessionEvent> {
     let item = params.get("item").unwrap_or(&Value::Null);
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -3791,6 +3796,18 @@ fn map_item(params: &Value, completed: bool) -> Vec<SessionEvent> {
         "userMessage" => {}
         // ⭐ A1: ANY unknown item type (incl. a future codex variant) → opaque,
         // NEVER a panic. This is the freeze-blocker fix made structural.
+        // A COMPLETED contextCompaction item is codex's proof that the
+        // compaction was installed. A failed compaction ends the turn
+        // `failed` (an error terminal), but an interrupted one — user
+        // interrupt or a PreCompact hook that stopped it — ends
+        // `interrupted`, which surfaces as a plain Finish. Give the
+        // completed item its own tag so the session→stream bridge can
+        // turn it into the internal ContextCompacted signal. The started
+        // item keeps the generic tag.
+        "contextCompaction" if completed => out.push(SessionEvent::AdapterSpecific {
+            tag: CODEX_CONTEXT_COMPACTION_COMPLETED_TAG.to_string(),
+            payload: item.clone(),
+        }),
         other => out.push(SessionEvent::AdapterSpecific {
             tag: format!("codex_item:{other}"),
             payload: item.clone(),
@@ -5554,6 +5571,31 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["type"], "text");
         assert_eq!(items[0]["text"], "[Attached file: /abs/notes.txt]");
+    }
+
+    #[test]
+    fn completed_context_compaction_item_gets_completion_tag() {
+        let params = serde_json::json!({
+            "item": {"type": "contextCompaction", "id": "c1"},
+            "threadId": "th1",
+            "turnId": "t1"
+        });
+        let completed = map_item(&params, true);
+        assert!(
+            matches!(
+                completed.as_slice(),
+                [SessionEvent::AdapterSpecific { tag, .. }] if tag == CODEX_CONTEXT_COMPACTION_COMPLETED_TAG
+            ),
+            "completed contextCompaction → completion marker, got {completed:?}"
+        );
+        let started = map_item(&params, false);
+        assert!(
+            matches!(
+                started.as_slice(),
+                [SessionEvent::AdapterSpecific { tag, .. }] if tag == "codex_item:contextCompaction"
+            ),
+            "started contextCompaction keeps the generic tag, got {started:?}"
+        );
     }
 
     // ===== ⭐ A1: ThreadItem closed-enum panic guard (freeze-blocker) =====
