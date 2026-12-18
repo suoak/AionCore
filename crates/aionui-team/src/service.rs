@@ -166,6 +166,10 @@ pub struct TeamSessionService {
     /// M8 E7-5: optional port to append Leader eval comments on the E6 board.
     /// `None` until the composition layer wires ConversationService.
     board_timeline: Arc<RwLock<Option<Arc<dyn BoardWorkItemTimelinePort>>>>,
+    /// Persisted context-usage reader injected into each new TeamSession for
+    /// the leader's proactive compaction. None until the composition layer
+    /// wires it; until then the check is disabled.
+    context_usage_port: Arc<RwLock<Option<Arc<dyn crate::ports::ConversationContextUsagePort>>>>,
 }
 
 impl TeamSessionService {
@@ -287,6 +291,7 @@ impl TeamSessionService {
             user_order: Arc::new(RwLock::new(None)),
             self_ref: weak.clone(),
             board_timeline: Arc::new(RwLock::new(None)),
+            context_usage_port: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -324,6 +329,19 @@ impl TeamSessionService {
         if let Ok(mut guard) = self.board_timeline.write() {
             *guard = Some(port);
         }
+    }
+
+    /// Wire the persisted context-usage reader for leader proactive compaction.
+    /// Sessions started afterwards read it; already-running sessions pick it up
+    /// only if they were started after this call.
+    pub fn with_context_usage_port(&self, port: Arc<dyn crate::ports::ConversationContextUsagePort>) {
+        if let Ok(mut guard) = self.context_usage_port.write() {
+            *guard = Some(port);
+        }
+    }
+
+    fn context_usage_port(&self) -> Option<Arc<dyn crate::ports::ConversationContextUsagePort>> {
+        self.context_usage_port.read().ok().and_then(|guard| guard.clone())
     }
 
     pub(crate) fn board_timeline_port(&self) -> Option<Arc<dyn BoardWorkItemTimelinePort>> {
@@ -1285,7 +1303,14 @@ impl TeamSessionService {
         )
         .await
         {
-            Ok(session) => Arc::new(session.with_slash_command_port(self.slash_command_port.clone())),
+            Ok(session) => {
+                let session = session.with_slash_command_port(self.slash_command_port.clone());
+                let session = match self.context_usage_port() {
+                    Some(port) => session.with_context_usage_port(port),
+                    None => session,
+                };
+                Arc::new(session)
+            }
             Err(e) => {
                 self.broadcast_session_status(
                     &user_id,

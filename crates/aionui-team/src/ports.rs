@@ -319,3 +319,17 @@ pub trait SquadWorkItemWorktreePort: Send + Sync {
         workspace: Option<&str>,
     ) -> Result<Option<aionui_api_types::SquadWorkItemWorktree>, SquadWorktreeError>;
 }
+
+/// Reads the latest context usage Core persisted for a conversation
+/// (`acp_session.session_config.runtime.context_usage`, `{used, size, ...}`).
+/// Used by the leader's proactive compaction check. Implemented by the
+/// composition layer over the ACP session repository.
+#[async_trait]
+pub trait ConversationContextUsagePort: Send + Sync {
+    /// `Ok(None)` when no usage has been recorded for the conversation.
+    async fn load_context_usage(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<serde_json::Value>, TeamError>;
+}
