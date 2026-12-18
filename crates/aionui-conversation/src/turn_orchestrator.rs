@@ -571,6 +571,36 @@ impl ConversationTurnOrchestrator {
             let lifecycle = runtime_state.lifecycle_for(&conv_id);
             if !attempt_result.outcome.terminal.is_error() {
                 if recovery_phase == RecoveryPhase::Compacting {
+                    // aionrs finishes a `/compact` turn normally even when the
+                    // compact failed (it emits "Compact failed: …" and then
+                    // returns success) or did nothing ("Context is already
+                    // compact"). Replaying then sends the same overflowing
+                    // prompt into the same context. Only replay when aionrs
+                    // reported that it actually compacted. Claude and Codex do
+                    // not emit these tips, so their compact turns keep the
+                    // terminal-only check.
+                    if attempt_result.agent_type == AgentType::Aionrs {
+                        let summary = &attempt_result.summary;
+                        let compacted = summary.aionrs_compact_completed
+                            && !summary.aionrs_compact_noop
+                            && !summary.aionrs_compact_failed;
+                        if !compacted {
+                            warn!(
+                                conversation_id = %conv_id,
+                                turn_id = %turn_id,
+                                attempt = attempt_number,
+                                compact_completed = summary.aionrs_compact_completed,
+                                compact_noop = summary.aionrs_compact_noop,
+                                compact_failed = summary.aionrs_compact_failed,
+                                "conversation turn aionrs /compact did not shrink context; not replaying"
+                            );
+                            final_error_message = Some(
+                                "Context compaction did not reduce the conversation context; the original message was not replayed"
+                                    .to_owned(),
+                            );
+                            break ConversationTurnStatus::Failed;
+                        }
+                    }
                     info!(
                         conversation_id = %conv_id,
                         turn_id = %turn_id,

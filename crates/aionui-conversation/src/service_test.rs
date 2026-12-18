@@ -11,7 +11,9 @@ use aionui_ai_agent::protocol::events::tool_call::{
     AcpToolCallContentItem, AcpToolCallEventData, AcpToolCallKind, AcpToolCallSessionUpdateKind, AcpToolCallStatus,
     AcpToolCallUpdateData, ToolCallEventData, ToolCallStatus,
 };
-use aionui_ai_agent::protocol::events::{AgentStreamEvent, ErrorEventData, FinishEventData, TextEventData};
+use aionui_ai_agent::protocol::events::{
+    AgentStreamEvent, ErrorEventData, FinishEventData, TextEventData, TipType, TipsEventData,
+};
 use aionui_ai_agent::types::{
     AIONUI_BASE_URL_ENV, AIONUI_HELPER_BIN_ENV, AIONUI_RUNTIME_TOKEN_ENV, AionrsRuntimeToolPolicy, BuildTaskOptions,
     CONVERSATION_RUNTIME_CONTEXT_VERSION, SendMessageData,
@@ -6995,7 +6997,16 @@ async fn context_overflow_compacts_then_replays_original_content_for_aionrs() {
             &conv.id,
             vec![
                 vec![overflow],
-                vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
+                vec![
+                    AgentStreamEvent::Tips(TipsEventData {
+                        content: "Context compacted: 98k → compact (30 messages summarized)".into(),
+                        tip_type: TipType::Success,
+                        code: None,
+                        params: None,
+                        supersedes_key: None,
+                    }),
+                    AgentStreamEvent::Finish(FinishEventData::default()),
+                ], // /compact
                 vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
             ],
         )
@@ -7017,6 +7028,225 @@ async fn context_overflow_compacts_then_replays_original_content_for_aionrs() {
             "aionrs leader wake".to_owned(),
         ],
         "aionrs overflow must compact once then replay the original content"
+    );
+}
+
+#[tokio::test]
+
+async fn aionrs_compact_success_tip_allows_replay() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![
+                vec![overflow],
+                vec![
+                    AgentStreamEvent::Tips(TipsEventData {
+                        content: "Context compacted: 120k → compact (40 messages summarized)".into(),
+                        tip_type: TipType::Success,
+                        code: None,
+                        params: None,
+                        supersedes_key: None,
+                    }),
+                    AgentStreamEvent::Finish(FinishEventData::default()),
+                ], // /compact
+                vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+            ],
+        )
+        .with_agent_type(AgentType::Aionrs),
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "aionrs leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    let expected = vec![
+        "aionrs leader wake".to_owned(),
+        "/compact".to_owned(),
+        "aionrs leader wake".to_owned(),
+    ];
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        expected,
+        "aionrs compact that reported completion must replay the original content"
+    );
+}
+
+#[tokio::test]
+
+async fn aionrs_already_compact_noop_does_not_replay() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![
+                vec![overflow],
+                vec![
+                    AgentStreamEvent::Tips(TipsEventData {
+                        content: "Context is already compact".into(),
+                        tip_type: TipType::Success,
+                        code: None,
+                        params: None,
+                        supersedes_key: None,
+                    }),
+                    AgentStreamEvent::Finish(FinishEventData::default()),
+                ], // /compact
+                vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+            ],
+        )
+        .with_agent_type(AgentType::Aionrs),
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "aionrs leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    let expected = vec!["aionrs leader wake".to_owned(), "/compact".to_owned()];
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        expected,
+        "aionrs /compact that did nothing must not replay the overflowing content"
+    );
+}
+
+#[tokio::test]
+
+async fn aionrs_compact_failure_followed_by_finish_does_not_replay() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![
+                vec![overflow],
+                vec![
+                    AgentStreamEvent::Error(ErrorEventData::legacy("Compact failed: summary request failed", None)),
+                    AgentStreamEvent::Finish(FinishEventData::default()),
+                ], // /compact
+                vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+            ],
+        )
+        .with_agent_type(AgentType::Aionrs),
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "aionrs leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    let expected = vec!["aionrs leader wake".to_owned(), "/compact".to_owned()];
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        expected,
+        "a failed aionrs compact must not replay even if the turn then finishes"
+    );
+}
+
+#[tokio::test]
+
+async fn aionrs_compact_without_completion_evidence_does_not_replay() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(
+        ScriptedAgent::new(
+            &conv.id,
+            vec![
+                vec![overflow],
+                vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
+                vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+            ],
+        )
+        .with_agent_type(AgentType::Aionrs),
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "aionrs leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    let expected = vec!["aionrs leader wake".to_owned(), "/compact".to_owned()];
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        expected,
+        "an aionrs compact turn with no completion tip must not be treated as a successful compact"
+    );
+}
+
+#[tokio::test]
+
+async fn claude_compact_finish_without_aionrs_tip_still_replays() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("claude"))
+        .await
+        .unwrap();
+
+    let overflow = AgentStreamEvent::Error(ErrorEventData::legacy(
+        "The request is too large for the configured model context window",
+        Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+    ));
+    let scripted_agent = Arc::new(ScriptedAgent::new(
+        &conv.id,
+        vec![
+            vec![overflow],
+            vec![AgentStreamEvent::Finish(FinishEventData::default())], // /compact
+            vec![AgentStreamEvent::Finish(FinishEventData::default())], // replay
+        ],
+    ));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let mut req = make_send_req();
+    req.content = "aionrs leader wake".into();
+    svc.send_message("user_1", &conv.id, req, &task_mgr_dyn).await.unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    let expected = vec![
+        "aionrs leader wake".to_owned(),
+        "/compact".to_owned(),
+        "aionrs leader wake".to_owned(),
+    ];
+    assert_eq!(
+        scripted_agent.sent_contents(),
+        expected,
+        "claude compact success has no aionrs tip and must still replay"
     );
 }
 

@@ -90,6 +90,13 @@ fn humanize_ms(ms: i64) -> String {
     }
 }
 
+/// Tip aionrs emits after its `/compact` command really summarized history.
+pub(crate) const AIONRS_COMPACT_COMPLETED_TIP_PREFIX: &str = "Context compacted:";
+/// Tip aionrs emits when `/compact` did nothing because there was too little history.
+pub(crate) const AIONRS_COMPACT_NOOP_TIP: &str = "Context is already compact";
+/// Prefix of the Error event aionrs emits when its `/compact` command fails.
+pub(crate) const AIONRS_COMPACT_FAILED_PREFIX: &str = "Compact failed:";
+
 /// Conservative summary of what happened during one agent send attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnAttemptSummary {
@@ -103,6 +110,17 @@ pub struct TurnAttemptSummary {
     /// orchestrator reflect "needs auth" into the agent's availability even
     /// though the turn itself is not an error.
     pub needs_auth: bool,
+    /// aionrs reports the result of its local `/compact` command as a tip:
+    /// "Context compacted: …" after real summarization. Recorded so the
+    /// orchestrator can tell a compact that shrank context from one that did not.
+    pub aionrs_compact_completed: bool,
+    /// aionrs tip "Context is already compact": the `/compact` command returned
+    /// success without summarizing anything (two or fewer messages).
+    pub aionrs_compact_noop: bool,
+    /// An `Error` event "Compact failed: …" was seen during this attempt. aionrs
+    /// emits it when its compact command fails, then still finishes the turn
+    /// normally, so the terminal alone can read as success if this event is lost.
+    pub aionrs_compact_failed: bool,
 }
 
 impl TurnAttemptSummary {
@@ -119,6 +137,9 @@ impl TurnAttemptSummary {
             self.terminal_error = other.terminal_error.clone();
         }
         self.terminal_error_deferred |= other.terminal_error_deferred;
+        self.aionrs_compact_completed |= other.aionrs_compact_completed;
+        self.aionrs_compact_noop |= other.aionrs_compact_noop;
+        self.aionrs_compact_failed |= other.aionrs_compact_failed;
     }
 }
 
@@ -654,6 +675,9 @@ impl StreamRelay {
 
                             if defer_clean_error {
                                 if let AgentStreamEvent::Error(data) = &event {
+                                    if data.message.trim_start().starts_with(AIONRS_COMPACT_FAILED_PREFIX) {
+                                        attempt.aionrs_compact_failed = true;
+                                    }
                                     attempt.terminal_error = Some(data.clone());
                                     attempt.terminal_error_deferred = true;
                                 }
@@ -686,6 +710,9 @@ impl StreamRelay {
                             }
                             self.forward_to_websocket(&event);
                             if let AgentStreamEvent::Error(data) = &event {
+                                if data.message.trim_start().starts_with(AIONRS_COMPACT_FAILED_PREFIX) {
+                                    attempt.aionrs_compact_failed = true;
+                                }
                                 attempt.terminal_error = Some(data.clone());
                             }
                             if !deleting {
@@ -794,6 +821,11 @@ impl StreamRelay {
                             }
                             if data.code.as_deref() == Some("ACP_EMPTY_TURN_NEEDS_AUTH") {
                                 attempt.needs_auth = true;
+                            }
+                            if data.content.trim() == AIONRS_COMPACT_NOOP_TIP {
+                                attempt.aionrs_compact_noop = true;
+                            } else if data.content.trim_start().starts_with(AIONRS_COMPACT_COMPLETED_TIP_PREFIX) {
+                                attempt.aionrs_compact_completed = true;
                             }
                             // A card that supersedes itself gets this turn's
                             // running totals before it goes anywhere, so the

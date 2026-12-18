@@ -51,10 +51,12 @@ impl TurnRecoveryPolicy {
             && backend_supports_slash_compact(agent_type, backend)
         {
             // Context overflow cannot be fixed by replaying the same prompt.
-            // Only backends with a real compact mechanism (Codex thread/compact/start,
-            // Claude CLI /compact → compact_boundary) get CompactThenReplayOnce.
-            // Aionrs / Antigravity / unknown ACP would treat literal "/compact" as
-            // ordinary text, "succeed", then replay the same overflowing prompt.
+            // Only backends with a real compact mechanism get CompactThenReplayOnce:
+            // Codex thread/compact/start, Claude CLI /compact → compact_boundary,
+            // and aionrs, which runs "/compact" locally as real summarization.
+            // Antigravity and unknown ACP agents are not known to compact on
+            // "/compact" and could treat it as ordinary text, "succeed", then
+            // replay the same overflowing prompt.
             TurnRecoveryDecision::CompactThenReplayOnce {
                 reason: AgentKillReason::AgentErrorRecovery,
             }
