@@ -486,6 +486,7 @@ pub async fn build_module_states(
             }),
             teams: None,
             work_item_worktrees: None,
+            work_item_provisioner: None,
         },
         session_message: build_module_state_phase(&boot, "session_message", || build_session_message_state(services)),
         skill_runtime: build_module_state_phase(&boot, "skill_runtime", || build_skill_runtime_state(services)),
@@ -522,6 +523,10 @@ pub async fn build_module_states(
             projects: services.project_service.clone(),
         },
     ));
+    // Enterprise Squad workflow blueprints: provision E6 work items on launch.
+    states.squad.work_item_provisioner = Some(Arc::new(ConversationSquadWorkItemProvisioner {
+        conversation: services.conversation_service.clone(),
+    }));
     // M8 E7-6: board cards show the run state of the linked Squad instance.
     // Weak: the team service already holds the conversation service.
     services
@@ -1459,6 +1464,64 @@ impl BoardWorkItemTimelinePort for ConversationBoardTimeline {
             .await
             .map(|_| ())
             .map_err(|error| aionui_team::TeamError::InvalidRequest(format!("board timeline write failed: {error}")))
+    }
+}
+
+/// Enterprise Squad workflow blueprints: [`aionui_team::SquadWorkItemProvisionPort`]
+/// over `ConversationService`. Creates an E6 task-board work item, moves it to
+/// `todo`, and assigns it to the Squad template.
+struct ConversationSquadWorkItemProvisioner {
+    conversation: ConversationService,
+}
+
+#[async_trait::async_trait]
+impl aionui_team::SquadWorkItemProvisionPort for ConversationSquadWorkItemProvisioner {
+    async fn create_and_assign_to_squad(
+        &self,
+        user_id: &str,
+        request: aionui_team::SquadWorkItemProvisionRequest,
+    ) -> Result<String, aionui_team::TeamError> {
+        let created = self
+            .conversation
+            .create_task_session(
+                user_id,
+                aionui_api_types::CreateTaskSessionRequest {
+                    title: request.title,
+                    project_id: request.project_id,
+                    conversation_id: None,
+                    mode: aionui_api_types::TaskSessionMode::Agent,
+                    objective: request.objective,
+                    acceptance_criteria: Vec::new(),
+                    status: aionui_api_types::TaskSessionStatus::Draft,
+                    agent_type: request.leader_backend,
+                    agent_session_id: None,
+                    flow: aionui_api_types::CreateTaskFlowFields {
+                        repo_path: request.repo_path,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .map_err(|error| aionui_team::TeamError::InvalidRequest(format!("work item create failed: {error}")))?;
+        self.conversation
+            .update_task_board(
+                user_id,
+                &created.id,
+                aionui_conversation::board::BoardActor::User,
+                aionui_api_types::UpdateTaskBoardRequest {
+                    board_status: Some(aionui_api_types::TaskBoardStatus::Todo),
+                    assignee: Some(Some(aionui_api_types::TaskAssignee {
+                        kind: aionui_api_types::TaskAssigneeKind::Squad,
+                        id: request.squad_template_id,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| {
+                aionui_team::TeamError::InvalidRequest(format!("work item board assign failed: {error}"))
+            })?;
+        Ok(created.id)
     }
 }
 

@@ -319,3 +319,27 @@ pub trait SquadWorkItemWorktreePort: Send + Sync {
         workspace: Option<&str>,
     ) -> Result<Option<aionui_api_types::SquadWorkItemWorktree>, SquadWorktreeError>;
 }
+
+/// Input for provisioning a task-board work item directly from a runnable
+/// enterprise Squad workflow blueprint launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SquadWorkItemProvisionRequest {
+    pub title: String,
+    pub objective: String,
+    pub squad_template_id: String,
+    pub leader_backend: String,
+    pub project_id: Option<String>,
+    pub repo_path: Option<String>,
+}
+
+/// Provisions an E6 task-board work item in `todo` assigned to a Squad
+/// template, implemented by the composition layer over `ConversationService`
+/// (this crate must not depend on `aionui-conversation`).
+#[async_trait]
+pub trait SquadWorkItemProvisionPort: Send + Sync {
+    async fn create_and_assign_to_squad(
+        &self,
+        user_id: &str,
+        request: SquadWorkItemProvisionRequest,
+    ) -> Result<String, TeamError>;
+}

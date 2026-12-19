@@ -302,6 +302,10 @@ pub struct SquadInstantiateInput {
     /// Core tries `workspace`, then the work item's project workspace folder.
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// Optional ordered starter workflow tasks to seed into the spawned team's
+    /// task board immediately after instantiation.
+    #[serde(default)]
+    pub initial_tasks: Vec<SquadSeedTaskInput>,
 }
 
 /// M8 Q12: the managed worktree shared by every Squad instance of one work
@@ -327,6 +331,10 @@ pub struct SquadInstantiateResponse {
     /// worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<SquadWorkItemWorktree>,
+    /// Seeded workflow tasks created in the spawned team's task board.
+    /// Omitted when empty so existing callers see the same shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seeded_tasks: Vec<crate::TeamTaskResponse>,
 }
 
 /// M8 E7-5: Squad run state shown on board cards / team page
@@ -356,6 +364,163 @@ pub struct SquadRunPayload {
     pub leader_mode: Option<String>,
     /// Epoch ms: newest task update, falling back to team `updated_at`.
     pub updated_at: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Enterprise Squad workflow blueprints (runnable presets wired to team spawn
+// + task board)
+// ---------------------------------------------------------------------------
+
+/// One starter workflow task seeded into a spawned Squad team's task board.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SquadSeedTaskInput {
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Role title (`"Leader"` or a member `role_title`) whose spawned slot
+    /// will own this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_role: Option<String>,
+    /// 0-based indices of earlier tasks in the same list that block this task.
+    #[serde(default)]
+    pub depends_on: Vec<usize>,
+}
+
+/// Enterprise category for built-in runnable Squad workflow blueprints.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SquadBlueprintCategory {
+    Engineering,
+    Quality,
+    Operations,
+    Release,
+}
+
+/// One role slot defined by a built-in Squad workflow blueprint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SquadBlueprintRole {
+    pub role_title: String,
+    pub role_description: String,
+    pub max_parallel: u32,
+    /// Suggested eligible assistant from the current user's live catalog, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_assistant_id: Option<String>,
+}
+
+/// One starter task stage defined by a built-in Squad workflow blueprint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SquadBlueprintStarterTask {
+    pub subject: String,
+    pub description: String,
+    pub owner_role: String,
+    #[serde(default)]
+    pub depends_on: Vec<usize>,
+}
+
+/// Built-in runnable enterprise Squad workflow blueprint enriched with live
+/// readiness against the current user's eligible assistant catalog.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SquadBlueprint {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: SquadBlueprintCategory,
+    pub recommended_leader_mode: SquadLeaderMode,
+    /// Effective leader mode suggested for the current catalog (`route_only`
+    /// when an enforceable backend is available, otherwise `route_and_work`).
+    pub suggested_leader_mode: SquadLeaderMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_leader_assistant_id: Option<String>,
+    pub roles: Vec<SquadBlueprintRole>,
+    pub starter_tasks: Vec<SquadBlueprintStarterTask>,
+    /// `true` when the current user's catalog has enough distinct eligible
+    /// assistants to instantiate this blueprint without manual creation first.
+    pub ready: bool,
+    /// How many additional distinct team-selectable assistants are needed when
+    /// `ready` is `false`.
+    pub missing_assistants: usize,
+}
+
+/// Explicit `role_title -> assistant_id` override when creating or launching a
+/// blueprint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SquadBlueprintRoleAssignment {
+    pub role_title: String,
+    pub assistant_id: String,
+}
+
+/// `POST /api/squads/blueprints/{id}/create` body (all optional).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SquadBlueprintCreateInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub leader_assistant_id: Option<String>,
+    #[serde(default)]
+    pub leader_mode: Option<SquadLeaderMode>,
+    #[serde(default)]
+    pub member_assignments: Vec<SquadBlueprintRoleAssignment>,
+    #[serde(default)]
+    pub visibility: SquadVisibility,
+}
+
+/// `POST /api/squads/blueprints/{id}/launch` body: one-shot runnable launch
+/// that provisions or reuses a Squad template, creates and assigns a task-board
+/// work item, spawns the Team (with optional shared worktree), and seeds the
+/// blueprint's starter task DAG.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SquadBlueprintLaunchInput {
+    /// Concrete goal/brief for this workflow run (1..=4000 chars).
+    pub objective: String,
+    /// Work item and team title; defaults to `"{blueprint.name}: {objective}"`.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Reuse an existing Squad template instead of creating a new one from the
+    /// blueprint.
+    #[serde(default)]
+    pub squad_template_id: Option<String>,
+    /// Name for the created Squad template when `squad_template_id` is omitted.
+    #[serde(default)]
+    pub squad_name: Option<String>,
+    /// Optional project id for the created task-board work item.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Shared workspace path when not using a managed worktree.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Git repository path for the work item's shared managed worktree.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub leader_assistant_id: Option<String>,
+    #[serde(default)]
+    pub leader_mode: Option<SquadLeaderMode>,
+    #[serde(default)]
+    pub member_assignments: Vec<SquadBlueprintRoleAssignment>,
+    /// Defaults to `true`: create an E6 task-board work item in `todo`
+    /// assigned to the Squad so the board card tracks `squad_run`.
+    #[serde(default)]
+    pub create_work_item: Option<bool>,
+    /// Defaults to `true`: seed the blueprint's starter task DAG into
+    /// `team_tasks`.
+    #[serde(default)]
+    pub seed_starter_tasks: Option<bool>,
+}
+
+/// `POST /api/squads/blueprints/{id}/launch` response.
+#[derive(Debug, Clone, Serialize)]
+pub struct SquadBlueprintLaunchResponse {
+    pub blueprint_id: String,
+    pub squad_template: SquadTemplate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    pub team: crate::TeamResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<SquadWorkItemWorktree>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seeded_tasks: Vec<crate::TeamTaskResponse>,
 }
 
 #[cfg(test)]
