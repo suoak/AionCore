@@ -230,6 +230,9 @@ pub struct AgentTurnDiagnostics {
     pub error_message: Option<String>,
     pub truncated_max_tokens: bool,
     pub produced_actionable_output: bool,
+    /// True when the turn overflowed its context window, the backend compacted
+    /// the conversation, and the original content was replayed successfully.
+    pub compacted_and_replayed: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -62,6 +62,9 @@ pub(crate) struct ConversationTurnResult {
     pub assistant_output: Option<String>,
     pub truncated_max_tokens: bool,
     pub produced_actionable_output: bool,
+    /// True when this turn hit a context overflow, was compacted by the
+    /// backend, and the original content was replayed successfully.
+    pub compacted_and_replayed: bool,
 }
 
 pub(crate) struct ConversationTurnOrchestrator {
@@ -186,6 +189,7 @@ impl ConversationTurnOrchestrator {
                     assistant_output: None,
                     truncated_max_tokens: false,
                     produced_actionable_output: false,
+                    compacted_and_replayed: false,
                 });
             }
         };
@@ -226,6 +230,7 @@ impl ConversationTurnOrchestrator {
                 assistant_output: None,
                 truncated_max_tokens: false,
                 produced_actionable_output: false,
+                compacted_and_replayed: false,
             });
         }
 
@@ -288,6 +293,7 @@ impl ConversationTurnOrchestrator {
                 assistant_output: None,
                 truncated_max_tokens: false,
                 produced_actionable_output: false,
+                compacted_and_replayed: false,
             });
         }
 
@@ -406,6 +412,7 @@ impl ConversationTurnOrchestrator {
                             assistant_output: None,
                             truncated_max_tokens: false,
                             produced_actionable_output: false,
+                            compacted_and_replayed: false,
                         });
                     }
                 }
@@ -873,6 +880,8 @@ impl ConversationTurnOrchestrator {
             assistant_output: if final_failed { None } else { final_assistant_output },
             truncated_max_tokens: final_truncated_max_tokens,
             produced_actionable_output: final_produced_actionable_output,
+            compacted_and_replayed: final_status == ConversationTurnStatus::Completed
+                && recovery_phase == RecoveryPhase::ReplayingAfterCompact,
         }
     }
 }

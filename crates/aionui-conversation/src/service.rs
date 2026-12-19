@@ -979,6 +979,9 @@ pub struct ConversationAgentTurnOutcome {
     pub assistant_output: Option<String>,
     pub truncated_max_tokens: bool,
     pub produced_actionable_output: bool,
+    /// True when the turn overflowed its context window, was compacted, and
+    /// the original content was replayed successfully (compact-then-replay).
+    pub compacted_and_replayed: bool,
     pub runtime: ConversationRuntimeSummary,
 }
 
@@ -7491,6 +7494,7 @@ impl ConversationService {
                     assistant_output: None,
                     truncated_max_tokens: false,
                     produced_actionable_output: false,
+                    compacted_and_replayed: false,
                     runtime: self.runtime_summary_for(&request.conversation_id).await,
                 });
             }
@@ -7532,6 +7536,7 @@ impl ConversationService {
             assistant_output: result.assistant_output,
             truncated_max_tokens: result.truncated_max_tokens,
             produced_actionable_output: result.produced_actionable_output,
+            compacted_and_replayed: result.compacted_and_replayed,
         })
     }
 

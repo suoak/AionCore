@@ -5015,3 +5015,149 @@ mod member_delivery_failure_timeline_tests {
         session.stop();
     }
 }
+
+#[cfg(test)]
+mod leader_compaction_notice_work_item_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::ports::BoardWorkItemTimelinePort;
+    use crate::test_utils::workspace_harness::setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster;
+
+    #[derive(Default)]
+    struct RecordingTimeline {
+        writes: Mutex<Vec<(String, String, String, String)>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl BoardWorkItemTimelinePort for RecordingTimeline {
+        async fn append_leader_eval_comment(
+            &self,
+            user_id: &str,
+            work_item_id: &str,
+            author_agent_id: &str,
+            body: &str,
+        ) -> Result<(), TeamError> {
+            if self.fail {
+                return Err(TeamError::InvalidRequest("forced timeline failure".into()));
+            }
+            self.writes.lock().unwrap().push((
+                user_id.to_owned(),
+                work_item_id.to_owned(),
+                author_agent_id.to_owned(),
+                body.to_owned(),
+            ));
+            Ok(())
+        }
+    }
+
+    async fn live_session(svc: &Arc<TeamSessionService>, team_id: &str) -> Arc<crate::session::TeamSession> {
+        svc.ensure_session("user-test", team_id).await.unwrap();
+        svc.sessions
+            .get(team_id)
+            .map(|entry| Arc::clone(&entry.session))
+            .expect("live session")
+    }
+
+    const NOTICE: &str = "[Leader Context Compacted] Lead (claude) hit a context limit, compacted the conversation, and replayed the wake turn.";
+
+    #[tokio::test]
+    async fn leader_notices_are_mirrored_to_linked_work_item_timeline() {
+        let (svc, repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+        let timeline = Arc::new(RecordingTimeline::default());
+        svc.with_board_timeline_port(timeline.clone());
+        let created = svc
+            .create_team(
+                "user-test",
+                crate::service::tests::two_agent_team_request("Linked Notices"),
+            )
+            .await
+            .unwrap();
+        repo.set_work_item(&created.id, "wi-linked");
+        let session = live_session(&svc, &created.id).await;
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .expect("lead")
+            .slot_id
+            .clone();
+
+        let deferred = crate::leader_resilience::build_mailbox_deferred_notice("Lead", 10, 5);
+        session.project_leader_resilience_notice(&lead, NOTICE).await;
+        session.project_leader_resilience_notice(&lead, &deferred).await;
+
+        let writes = timeline.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(writes[0].0, "user-test");
+        assert_eq!(writes[0].1, "wi-linked");
+        assert_eq!(writes[0].2, lead);
+        assert_eq!(writes[0].3, NOTICE);
+        assert_eq!(
+            writes[1].3,
+            "[Leader Mailbox Deferred] Lead received 10 message(s) this turn and deferred 5 older/excess message(s) to the next wake."
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn leader_notices_without_linked_work_item_skip_timeline_gracefully() {
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+        let timeline = Arc::new(RecordingTimeline::default());
+        svc.with_board_timeline_port(timeline.clone());
+        let created = svc
+            .create_team(
+                "user-test",
+                crate::service::tests::two_agent_team_request("Unlinked Notices"),
+            )
+            .await
+            .unwrap();
+        let session = live_session(&svc, &created.id).await;
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .expect("lead")
+            .slot_id
+            .clone();
+
+        session.project_leader_resilience_notice(&lead, NOTICE).await;
+        assert!(timeline.writes.lock().unwrap().is_empty());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn leader_notice_timeline_write_failure_is_non_fatal() {
+        let (svc, repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+        let timeline = Arc::new(RecordingTimeline {
+            fail: true,
+            ..Default::default()
+        });
+        svc.with_board_timeline_port(timeline.clone());
+        let created = svc
+            .create_team(
+                "user-test",
+                crate::service::tests::two_agent_team_request("Failing Timeline"),
+            )
+            .await
+            .unwrap();
+        repo.set_work_item(&created.id, "wi-fail");
+        let session = live_session(&svc, &created.id).await;
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .expect("lead")
+            .slot_id
+            .clone();
+
+        session.project_leader_resilience_notice(&lead, NOTICE).await;
+        let lead_agent = session.scheduler().get_agent(&lead).await.unwrap();
+        assert_ne!(lead_agent.status, Some(crate::types::TeammateStatus::Error));
+        session.stop();
+    }
+}

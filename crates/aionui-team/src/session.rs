@@ -62,6 +62,9 @@ pub struct WakeInput {
     pub unread: Vec<crate::types::MailboxMessage>,
     /// Role of the wake target.
     pub agent_role: TeammateRole,
+    /// Number of claimed mailbox rows this bounded leader wake deferred to the
+    /// next wake (`0` when nothing was deferred).
+    pub deferred_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,12 +273,19 @@ impl TeamSession {
             })
             .await
         {
-            Ok(outcome) if outcome.status.is_success() => info!(
-                team_id = %self.team.id,
-                slot_id,
-                turn_id = %outcome.turn_id,
-                "leader proactive compact turn finished"
-            ),
+            Ok(outcome) if outcome.status.is_success() => {
+                info!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    turn_id = %outcome.turn_id,
+                    "leader proactive compact turn finished"
+                );
+                // Best-effort visibility only: a failed notice write is logged
+                // inside the helper and never affects the upcoming wake.
+                let notice =
+                    crate::leader_resilience::build_proactive_compact_notice(&agent.name, &agent.backend, percent);
+                self.project_leader_resilience_notice(slot_id, &notice).await;
+            }
             Ok(outcome) => warn!(
                 team_id = %self.team.id,
                 slot_id,
@@ -707,6 +717,7 @@ impl TeamSession {
                         first_message,
                         unread: claimed_unread,
                         agent_role: agent.role,
+                        deferred_count,
                     },
                 })
             }
@@ -5633,6 +5644,270 @@ mod tests {
             calls,
             vec![("c1".to_owned(), "/compact".to_owned())],
             "a user slash command runs alone, without a proactive compact in front"
+        );
+        session.stop();
+    }
+
+    // -- Leader compaction & mailbox deferral notices ------------------------
+
+    #[derive(Default)]
+    struct NoticeProjectionStore {
+        rows: Mutex<Vec<aionui_db::models::MessageRow>>,
+        fail: bool,
+    }
+
+    impl NoticeProjectionStore {
+        fn failing() -> Self {
+            Self {
+                rows: Mutex::new(Vec::new()),
+                fail: true,
+            }
+        }
+
+        fn contents(&self) -> Vec<String> {
+            self.rows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    serde_json::from_str::<serde_json::Value>(&r.content)
+                        .ok()
+                        .and_then(|v| v.get("content").and_then(|c| c.as_str()).map(str::to_owned))
+                        .unwrap_or_else(|| r.content.clone())
+                })
+                .collect()
+        }
+
+        fn rows(&self) -> Vec<aionui_db::models::MessageRow> {
+            self.rows.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TeamProjectionMessageStore for NoticeProjectionStore {
+        fn mint_message_id(&self) -> String {
+            format!("notice-{}", self.rows.lock().unwrap().len())
+        }
+
+        async fn find_projected_message(
+            &self,
+            _conversation_id: &str,
+            _msg_id: &str,
+            _msg_type: &str,
+        ) -> Result<Option<aionui_db::models::MessageRow>, TeamError> {
+            Ok(None)
+        }
+
+        async fn insert_projected_message(&self, row: &aionui_db::models::MessageRow) -> Result<(), TeamError> {
+            if self.fail {
+                return Err(TeamError::InvalidRequest("forced projection failure".into()));
+            }
+            self.rows.lock().unwrap().push(row.clone());
+            Ok(())
+        }
+    }
+
+    async fn notice_proactive_session(
+        turns: Arc<CompactRecordingTurnPort>,
+        usage: Arc<FakeUsagePort>,
+        store: Arc<NoticeProjectionStore>,
+    ) -> Arc<TeamSession> {
+        let repo: Arc<dyn ITeamRepository> = Arc::new(MockTeamRepo::new());
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let session = TeamSession::start(
+            make_team(),
+            repo,
+            broadcaster,
+            backend_path(),
+            empty_task_manager(),
+            turns,
+            noop_cancellation_port(),
+            store,
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        Arc::new(
+            session
+                .with_slash_command_port(Arc::new(CompactCatalogPort {
+                    advertises_compact: true,
+                }))
+                .with_context_usage_port(usage),
+        )
+    }
+
+    fn compacted_notices(store: &NoticeProjectionStore) -> Vec<String> {
+        store
+            .contents()
+            .into_iter()
+            .filter(|c| c.contains("[Leader Context Compacted]"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn proactive_compaction_emits_exact_notice_once_per_compact() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let store = Arc::new(NoticeProjectionStore::default());
+        let session = notice_proactive_session(turns.clone(), usage.clone(), store.clone()).await;
+
+        usage.set("c1", 170_000, Some(200_000)); // 85%
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.compact_calls_for("c1"), 1);
+        let notices = compacted_notices(&store);
+        assert_eq!(
+            notices,
+            vec![
+                "[Leader Context Compacted] Lead (acp) proactively compacted context before wake (~85% usage) to prevent overflow."
+                    .to_owned()
+            ]
+        );
+        let row = store
+            .rows()
+            .into_iter()
+            .find(|r| r.content.contains("[Leader Context Compacted]"))
+            .unwrap();
+        assert_eq!(row.conversation_id, "c1", "notice lands in the leader conversation");
+
+        // Same threshold crossing on later wakes: no second compact, no duplicate notice.
+        session.maybe_proactively_compact_leader("lead-1").await;
+        usage.set("c1", 190_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.compact_calls_for("c1"), 1);
+        assert_eq!(compacted_notices(&store).len(), 1);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn failed_or_skipped_proactive_compaction_emits_no_notice() {
+        let turns = Arc::new(CompactRecordingTurnPort {
+            fail_compact: true,
+            ..Default::default()
+        });
+        let usage = Arc::new(FakeUsagePort::default());
+        let store = Arc::new(NoticeProjectionStore::default());
+        let session = notice_proactive_session(turns.clone(), usage.clone(), store.clone()).await;
+
+        // Below threshold: nothing happens.
+        usage.set("c1", 100_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        usage.set("c1", 190_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.compact_calls_for("c1"), 1);
+        assert!(compacted_notices(&store).is_empty(), "{:?}", store.contents());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn proactive_compaction_notice_persistence_failure_is_non_fatal() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let store = Arc::new(NoticeProjectionStore::failing());
+        let session = notice_proactive_session(turns.clone(), usage.clone(), store.clone()).await;
+
+        usage.set("c1", 170_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.compact_calls_for("c1"), 1);
+        let lead = session.scheduler.get_agent("lead-1").await.unwrap();
+        assert_ne!(lead.status, Some(TeammateStatus::Error));
+        session.stop();
+    }
+
+    async fn queue_lead_messages(session: &Arc<TeamSession>, count: usize) {
+        session.seed_member_runtime_ready_for_test("lead-1");
+        for index in 0..count {
+            session
+                .send_agent_message_from_agent("worker-1", "lead-1", &format!("report-{index}"), None)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn notice_wake_session(
+        store: Arc<NoticeProjectionStore>,
+    ) -> (Arc<TeamSession>, Arc<CompactRecordingTurnPort>) {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let repo: Arc<dyn ITeamRepository> = Arc::new(MockTeamRepo::new());
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let session = TeamSession::start(
+            make_team(),
+            repo,
+            broadcaster,
+            backend_path(),
+            empty_task_manager(),
+            turns.clone(),
+            noop_cancellation_port(),
+            store,
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        (Arc::new(session), turns)
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..300 {
+            if done() {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    fn deferred_notices(store: &NoticeProjectionStore) -> Vec<String> {
+        store
+            .contents()
+            .into_iter()
+            .filter(|c| c.contains("[Leader Mailbox Deferred]"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bounded_leader_wake_emits_mailbox_deferred_notice() {
+        let store = Arc::new(NoticeProjectionStore::default());
+        let (session, turns) = notice_wake_session(store.clone()).await;
+        let total = crate::prompts::MAX_LEADER_WAKE_MESSAGES + 5;
+        queue_lead_messages(&session, total).await;
+        register_test_event_loop(&session, "lead-1");
+        session.event_loops.notify("lead-1");
+        assert!(
+            wait_until(|| !deferred_notices(&store).is_empty()).await,
+            "expected deferral notice, got {:?}",
+            store.contents()
+        );
+        let keep = crate::prompts::MAX_LEADER_WAKE_MESSAGES;
+        assert_eq!(
+            deferred_notices(&store),
+            vec![format!(
+                "[Leader Mailbox Deferred] Lead received {keep} message(s) this turn and deferred 5 older/excess message(s) to the next wake."
+            )]
+        );
+        // The next wake delivers the remaining 5 rows, which fit: no new notice.
+        assert!(
+            wait_until(|| turns.total_calls() >= 2).await,
+            "{:?}",
+            turns.calls.lock().unwrap()
+        );
+        assert_eq!(deferred_notices(&store).len(), 1, "{:?}", store.contents());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn leader_wake_within_bounds_emits_no_mailbox_deferred_notice() {
+        let store = Arc::new(NoticeProjectionStore::default());
+        let (session, turns) = notice_wake_session(store.clone()).await;
+        queue_lead_messages(&session, 3).await;
+        register_test_event_loop(&session, "lead-1");
+        session.event_loops.notify("lead-1");
+        assert!(wait_until(|| turns.total_calls() >= 1).await);
+        assert!(
+            deferred_notices(&store).is_empty(),
+            "deferred_count == 0 must not emit: {:?}",
+            store.contents()
         );
         session.stop();
     }
