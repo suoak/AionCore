@@ -104,6 +104,30 @@ pub fn build_continuation_failure_notice(leader_name: &str, backend: &str, reaso
     )
 }
 
+/// Honest notice surfaced when the leader context was proactively compacted
+/// before a wake because its persisted occupancy crossed the threshold.
+pub fn build_proactive_compact_notice(leader_name: &str, backend: &str, percent: u64) -> String {
+    format!(
+        "[Leader Context Compacted] {leader_name} ({backend}) proactively compacted context before wake (~{percent}% usage) to prevent overflow."
+    )
+}
+
+/// Honest notice surfaced when a leader wake hit a context limit, the backend
+/// compacted the conversation, and the original wake turn was replayed.
+pub fn build_overflow_compact_replay_notice(leader_name: &str, backend: &str) -> String {
+    format!(
+        "[Leader Context Compacted] {leader_name} ({backend}) hit a context limit, compacted the conversation, and replayed the wake turn."
+    )
+}
+
+/// Honest notice surfaced when a bounded leader wake deferred excess mailbox
+/// messages to the next wake.
+pub fn build_mailbox_deferred_notice(leader_name: &str, delivered_count: usize, deferred_count: usize) -> String {
+    format!(
+        "[Leader Mailbox Deferred] {leader_name} received {delivered_count} message(s) this turn and deferred {deferred_count} older/excess message(s) to the next wake."
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaderContinuationConfig {
     pub cooldown: Duration,

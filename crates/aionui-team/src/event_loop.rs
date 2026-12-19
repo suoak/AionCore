@@ -201,6 +201,24 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     if input.agent_role == crate::types::TeammateRole::Lead && !batch.is_command {
         ctx.session.maybe_proactively_compact_leader(&ctx.slot_id).await;
     }
+    // Bounded leader wake fan-in deferred excess mailbox rows: surface it on
+    // the leader timeline (best-effort, never affects the wake itself).
+    if input.agent_role == crate::types::TeammateRole::Lead && input.deferred_count > 0 {
+        let leader_name = ctx
+            .scheduler
+            .get_agent(&ctx.slot_id)
+            .await
+            .map(|a| a.name)
+            .unwrap_or_else(|_| ctx.slot_id.clone());
+        let notice = crate::leader_resilience::build_mailbox_deferred_notice(
+            &leader_name,
+            input.unread.len(),
+            input.deferred_count,
+        );
+        ctx.session
+            .project_leader_resilience_notice(&ctx.slot_id, &notice)
+            .await;
+    }
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
 
@@ -347,6 +365,22 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     };
 
     let outcome = maybe_run_host_side_leader_continuation(ctx, &batch, &input, outcome).await;
+
+    // Reactive overflow recovery (compact-then-replay) ran inside the
+    // conversation turn and the replayed wake completed: surface it on the
+    // leader timeline. Best-effort; the outcome itself is untouched.
+    if input.agent_role == crate::types::TeammateRole::Lead
+        && !batch.is_command
+        && !ctx.session.work_coordinator().is_batch_cancelled(&batch)
+        && outcome.status.is_success()
+        && outcome.diagnostics.compacted_and_replayed
+        && let Ok(agent) = ctx.scheduler.get_agent(&ctx.slot_id).await
+    {
+        let notice = crate::leader_resilience::build_overflow_compact_replay_notice(&agent.name, &agent.backend);
+        ctx.session
+            .project_leader_resilience_notice(&ctx.slot_id, &notice)
+            .await;
+    }
 
     let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;

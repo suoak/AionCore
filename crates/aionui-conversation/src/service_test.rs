@@ -60,7 +60,9 @@ use tokio::sync::{Notify, broadcast};
 
 use crate::service::{ConversationService, scope_prompt_attachment_ids};
 use crate::skill_resolver::{FixedSkillResolver, ResolvedAgentSkill, SkillResolver};
-use crate::{ConversationAgentTurnRequest, ConversationAgentTurnStatus, ConversationError};
+use crate::{
+    ConversationAgentTurnOutcome, ConversationAgentTurnRequest, ConversationAgentTurnStatus, ConversationError,
+};
 
 #[test]
 fn attachment_ids_are_stable_within_a_message_and_distinct_between_messages() {
@@ -6983,6 +6985,91 @@ async fn context_overflow_compacts_then_replays_original_content_for_claude() {
         user_texts.iter().all(|text| text.trim() != "/compact"),
         "recovery /compact must not pollute the visible transcript, got {user_texts:?}"
     );
+}
+
+#[tokio::test]
+async fn agent_turn_outcome_reports_compact_then_replay_only_when_it_happened() {
+    async fn run_case(turns: Vec<Vec<AgentStreamEvent>>) -> (ConversationAgentTurnOutcome, Vec<String>) {
+        let task_mgr = Arc::new(MockTaskManager::new());
+        let svc = ConversationService::new(
+            std::env::temp_dir(),
+            Arc::new(MockBroadcaster::new()),
+            Arc::new(FixedSkillResolver { names: vec![] }),
+            task_mgr.clone(),
+            Arc::new(MockRepo::new()),
+            Arc::new(StubAgentMetadataRepo),
+            Arc::new(StubAcpSessionRepo::default()),
+        );
+        let conv = svc
+            .create("user_1", make_create_req_with_backend("claude"))
+            .await
+            .unwrap();
+        let scripted_agent = Arc::new(ScriptedAgent::new(&conv.id, turns));
+        task_mgr.insert_agent(&conv.id, AgentInstance::Mock(scripted_agent.clone()));
+        let outcome = svc
+            .run_agent_turn(ConversationAgentTurnRequest {
+                user_id: "user_1".into(),
+                conversation_id: conv.id.clone(),
+                content: "leader wake".into(),
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+                required_runtime_mode: None,
+                full_auto_confirmed: false,
+                persist_user_message: false,
+                user_message_hidden: true,
+                on_started: None,
+            })
+            .await
+            .unwrap();
+        (outcome, scripted_agent.sent_contents())
+    }
+
+    let overflow = || {
+        AgentStreamEvent::Error(ErrorEventData::legacy(
+            "The request is too large for the configured model context window",
+            Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+        ))
+    };
+
+    let (plain, _) = run_case(vec![vec![AgentStreamEvent::Finish(FinishEventData::default())]]).await;
+    assert_eq!(plain.status, ConversationAgentTurnStatus::Completed);
+    assert!(
+        !plain.compacted_and_replayed,
+        "a plain turn never reports compact-then-replay"
+    );
+
+    let (recovered, sent) = run_case(vec![
+        vec![overflow()],
+        vec![
+            AgentStreamEvent::ContextCompacted,
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ],
+        vec![AgentStreamEvent::Finish(FinishEventData::default())],
+    ])
+    .await;
+    assert_eq!(recovered.status, ConversationAgentTurnStatus::Completed);
+    assert!(
+        recovered.compacted_and_replayed,
+        "a successful compact-then-replay must be reported on the turn outcome"
+    );
+    assert_eq!(
+        sent,
+        vec![
+            "leader wake".to_owned(),
+            "/compact".to_owned(),
+            "leader wake".to_owned()
+        ]
+    );
+
+    // Compact finished without proof of a completed compaction: no replay, no report.
+    let (not_compacted, sent) = run_case(vec![
+        vec![overflow()],
+        vec![AgentStreamEvent::Finish(FinishEventData::default())],
+    ])
+    .await;
+    assert_eq!(not_compacted.status, ConversationAgentTurnStatus::Failed);
+    assert!(!not_compacted.compacted_and_replayed);
+    assert_eq!(sent, vec!["leader wake".to_owned(), "/compact".to_owned()]);
 }
 
 #[tokio::test]

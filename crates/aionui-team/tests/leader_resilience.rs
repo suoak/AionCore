@@ -598,3 +598,91 @@ async fn compactable_claude_and_codex_leaders_do_not_trigger_host_side_rollover(
         session.event_loops().shutdown();
     }
 }
+
+fn unwrap_projected(content: &str) -> String {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|v| v.get("content").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| content.to_owned())
+}
+
+#[tokio::test]
+async fn leader_overflow_compact_then_replay_emits_exact_context_compacted_notice() {
+    let turn_port = Arc::new(ScriptedTurnPort::new(vec![ScriptedStep {
+        status: AgentTurnStatus::Completed,
+        diagnostics: AgentTurnDiagnostics {
+            compacted_and_replayed: true,
+            produced_actionable_output: true,
+            ..Default::default()
+        },
+    }]));
+    let (session, projection_store, _broadcaster) = build_session("claude", turn_port.clone()).await;
+
+    session.send_message("Coordinate the release", None).await.unwrap();
+    wait_for_turn_count(&turn_port, 1).await;
+
+    let notices: Vec<String> = projection_store
+        .projected_contents()
+        .iter()
+        .map(|c| unwrap_projected(c))
+        .filter(|c| c.contains("[Leader Context Compacted]"))
+        .collect();
+    assert_eq!(
+        notices,
+        vec![
+            "[Leader Context Compacted] LeadAgent (claude) hit a context limit, compacted the conversation, and replayed the wake turn."
+                .to_owned()
+        ]
+    );
+    assert!(turn_port.reset_calls().is_empty());
+    let lead = session.scheduler().get_agent("lead-1").await.unwrap();
+    assert_eq!(lead.status, Some(TeammateStatus::Idle));
+    session.event_loops().shutdown();
+}
+
+#[tokio::test]
+async fn leader_turn_without_compact_then_replay_emits_no_context_compacted_notice() {
+    let turn_port = Arc::new(ScriptedTurnPort::new(vec![ScriptedStep {
+        status: AgentTurnStatus::Completed,
+        diagnostics: AgentTurnDiagnostics {
+            produced_actionable_output: true,
+            ..Default::default()
+        },
+    }]));
+    let (session, projection_store, _broadcaster) = build_session("codex", turn_port.clone()).await;
+
+    session.send_message("Coordinate the release", None).await.unwrap();
+    wait_for_turn_count(&turn_port, 1).await;
+
+    let notices = projection_store.projected_contents();
+    assert!(
+        !notices.iter().any(|c| c.contains("[Leader Context Compacted]")),
+        "{notices:?}"
+    );
+    session.event_loops().shutdown();
+}
+
+#[tokio::test]
+async fn teammate_compact_then_replay_does_not_emit_leader_notice() {
+    let turn_port = Arc::new(ScriptedTurnPort::new(vec![ScriptedStep {
+        status: AgentTurnStatus::Completed,
+        diagnostics: AgentTurnDiagnostics {
+            compacted_and_replayed: true,
+            ..Default::default()
+        },
+    }]));
+    let (session, projection_store, _broadcaster) = build_session("claude", turn_port.clone()).await;
+
+    session
+        .send_message_to_agent("worker-1", "do work", None)
+        .await
+        .unwrap();
+    wait_for_turn_count(&turn_port, 1).await;
+
+    let notices = projection_store.projected_contents();
+    assert!(
+        !notices.iter().any(|c| c.contains("[Leader Context Compacted]")),
+        "{notices:?}"
+    );
+    session.event_loops().shutdown();
+}

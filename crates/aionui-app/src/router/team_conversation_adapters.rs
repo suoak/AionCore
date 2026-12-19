@@ -149,6 +149,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 error_message: outcome.error_message,
                 truncated_max_tokens: outcome.truncated_max_tokens,
                 produced_actionable_output: outcome.produced_actionable_output,
+                compacted_and_replayed: outcome.compacted_and_replayed,
             },
         })
     }
