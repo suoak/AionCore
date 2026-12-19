@@ -140,6 +140,9 @@ pub struct TeamSession {
     /// Reset only by constructing a fresh `TeamSession` during a new restore,
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
+    /// Safety gate bounding host-side continuation rollovers for non-compactable
+    /// leader backends (per-wake, cooldown, and sliding-window caps).
+    leader_continuation_gate: std::sync::Mutex<crate::leader_resilience::LeaderContinuationGate>,
 }
 
 impl TeamSession {
@@ -252,6 +255,7 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
+            leader_continuation_gate: std::sync::Mutex::new(crate::leader_resilience::LeaderContinuationGate::default()),
         })
     }
 
@@ -882,6 +886,109 @@ impl TeamSession {
             message_id: mailbox_message.id,
             run,
         })
+    }
+
+    /// Evaluate the per-session host-side continuation safety gate for a leader slot.
+    pub(crate) fn try_begin_leader_continuation(
+        &self,
+        slot_id: &str,
+        wake_attempt: usize,
+    ) -> crate::leader_resilience::ContinuationDecision {
+        let mut gate = self
+            .leader_continuation_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.evaluate(slot_id, wake_attempt, std::time::Instant::now())
+    }
+
+    /// Build a strictly bounded host-side continuation handoff prompt from durable
+    /// team state (member roster, task board, and the current wake's unread digest).
+    pub(crate) async fn build_leader_continuation_handoff(
+        &self,
+        slot_id: &str,
+        input: &WakeInput,
+    ) -> Result<(String, usize, usize), TeamError> {
+        let agent = self.scheduler.get_agent(slot_id).await?;
+        let agents = self.scheduler.list_agents().await;
+        let tasks = self.scheduler.list_tasks().await.unwrap_or_default();
+        let active_task_count = tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    crate::types::TaskStatus::Pending | crate::types::TaskStatus::InProgress
+                )
+            })
+            .count();
+        let member_count = agents.len();
+        let prompt = crate::leader_resilience::build_continuation_handoff_prompt(
+            &agent.name,
+            &agent.backend,
+            &agents,
+            &tasks,
+            &input.unread,
+        );
+        Ok((prompt, active_task_count, member_count))
+    }
+
+    /// Surface a clear, honest leader resilience notice on the leader conversation
+    /// timeline (and, best-effort, on the linked work-item timeline when bound).
+    /// Never enters the agent mailbox.
+    pub(crate) async fn project_leader_resilience_notice(&self, slot_id: &str, notice: &str) {
+        let agent = match self.scheduler.get_agent(slot_id).await {
+            Ok(agent) => agent,
+            Err(error) => {
+                tracing::warn!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    error = %error,
+                    "leader resilience notice skipped: agent lookup failed"
+                );
+                return;
+            }
+        };
+        let projection = TeamMessageProjection::new(self.projection_store.clone(), self.broadcaster.clone());
+        if let Err(error) = projection
+            .project(TeamProjectionRequest::team_system_visible(
+                &self.user_id,
+                &self.team.id,
+                slot_id,
+                &agent.conversation_id,
+                notice.to_owned(),
+                generate_id(),
+            ))
+            .await
+        {
+            tracing::warn!(
+                team_id = %self.team.id,
+                slot_id,
+                error = %error,
+                "leader resilience conversation notice projection failed"
+            );
+        }
+
+        // Best-effort: also append to linked work-item timeline when a work item is bound.
+        if let Some(service) = self.service.upgrade()
+            && let Ok(Some(work_item_id)) = service.team_work_item_id(self.team_id()).await
+            && let Some(port) = service.board_timeline_port()
+        {
+            let author = agent
+                .assistant_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slot_id);
+            if let Err(error) = port
+                .append_leader_eval_comment(self.user_id(), &work_item_id, author, notice)
+                .await
+            {
+                tracing::warn!(
+                    team_id = %self.team.id,
+                    work_item_id = %work_item_id,
+                    error = %error,
+                    "leader resilience work-item timeline write failed"
+                );
+            }
+        }
     }
 
     /// Project a semantic system notice into the target teammate conversation.
@@ -2695,6 +2802,7 @@ mod tests {
                 turn_id: "turn-background".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                diagnostics: crate::ports::AgentTurnDiagnostics::default(),
             })
         }
     }
@@ -2747,6 +2855,7 @@ mod tests {
                 turn_id: "turn-test".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                diagnostics: crate::ports::AgentTurnDiagnostics::default(),
             })
         }
     }

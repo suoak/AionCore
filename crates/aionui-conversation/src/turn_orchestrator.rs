@@ -57,8 +57,11 @@ pub(crate) enum ConversationTurnStatus {
 
 pub(crate) struct ConversationTurnResult {
     pub status: ConversationTurnStatus,
+    pub error_code: Option<aionui_api_types::AgentErrorCode>,
     pub error_message: Option<String>,
     pub assistant_output: Option<String>,
+    pub truncated_max_tokens: bool,
+    pub produced_actionable_output: bool,
 }
 
 pub(crate) struct ConversationTurnOrchestrator {
@@ -178,8 +181,11 @@ impl ConversationTurnOrchestrator {
                     .await;
                 return Err(ConversationTurnResult {
                     status: ConversationTurnStatus::Failed,
+                    error_code: None,
                     error_message: Some(failure_message),
                     assistant_output: None,
+                    truncated_max_tokens: false,
+                    produced_actionable_output: false,
                 });
             }
         };
@@ -215,8 +221,11 @@ impl ConversationTurnOrchestrator {
                 .await;
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Failed,
+                error_code: None,
                 error_message: Some(failure_message),
                 assistant_output: None,
+                truncated_max_tokens: false,
+                produced_actionable_output: false,
             });
         }
 
@@ -274,8 +283,11 @@ impl ConversationTurnOrchestrator {
             );
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Cancelled,
+                error_code: None,
                 error_message: None,
                 assistant_output: None,
+                truncated_max_tokens: false,
+                produced_actionable_output: false,
             });
         }
 
@@ -389,8 +401,11 @@ impl ConversationTurnOrchestrator {
                             .await;
                         return Err(ConversationTurnResult {
                             status: ConversationTurnStatus::Failed,
+                            error_code: None,
                             error_message: Some(failure_message),
                             assistant_output: None,
+                            truncated_max_tokens: false,
+                            produced_actionable_output: false,
                         });
                     }
                 }
@@ -508,8 +523,11 @@ impl ConversationTurnOrchestrator {
         let mut replayed = false;
         let superseding_tips = SupersedingTipTotals::default();
         let mut replay_started_at = None;
+        let mut final_error_code;
         let mut final_error_message;
         let mut final_assistant_output = None;
+        let mut final_truncated_max_tokens;
+        let mut final_produced_actionable_output;
         let mut auth_failure = false;
         let mut final_blocked = false;
 
@@ -537,7 +555,10 @@ impl ConversationTurnOrchestrator {
             {
                 Ok(result) => result,
                 Err(result) => {
+                    final_error_code = result.error_code;
                     final_error_message = result.error_message;
+                    final_truncated_max_tokens = result.truncated_max_tokens;
+                    final_produced_actionable_output = result.produced_actionable_output;
                     break result.status;
                 }
             };
@@ -545,9 +566,19 @@ impl ConversationTurnOrchestrator {
             // Track the final attempt's auth signal so the post-loop availability
             // write-back can reflect "needs sign-in" (last iteration wins).
             auth_failure = terminal_is_auth_failure(&attempt_result.outcome);
+            final_error_code = attempt_result.outcome.terminal.code();
+            final_truncated_max_tokens = attempt_result.summary.truncated_max_tokens;
+            final_produced_actionable_output = attempt_result.summary.saw_actionable_output
+                || attempt_result.summary.saw_tool_or_side_effect
+                || attempt_result
+                    .outcome
+                    .assistant_output
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
 
             let lifecycle = runtime_state.lifecycle_for(&conv_id);
             if !attempt_result.outcome.terminal.is_error() {
+                final_error_code = None;
                 final_error_message = None;
                 final_assistant_output = attempt_result.outcome.assistant_output.clone();
                 if replayed {
@@ -728,8 +759,11 @@ impl ConversationTurnOrchestrator {
 
         ConversationTurnResult {
             status: final_status,
+            error_code: if final_failed { final_error_code } else { None },
             error_message: if final_failed { final_error_message } else { None },
             assistant_output: if final_failed { None } else { final_assistant_output },
+            truncated_max_tokens: final_truncated_max_tokens,
+            produced_actionable_output: final_produced_actionable_output,
         }
     }
 }

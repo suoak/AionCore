@@ -33,8 +33,8 @@ use aionui_db::{
 use aionui_realtime::EventBroadcaster;
 
 use aionui_team::ports::{
-    AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnStarted, AgentTurnStatus, TeamAssistantCatalogEntry, TeamAssistantCatalogPort,
+    AgentTurnCancellationPort, AgentTurnDiagnostics, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome,
+    AgentTurnRequest, AgentTurnStarted, AgentTurnStatus, TeamAssistantCatalogEntry, TeamAssistantCatalogPort,
     TeamConversationBindingLookup, TeamConversationLookupPort, TeamToolCapabilityPort,
 };
 use aionui_team::session::SpawnAgentRequest;
@@ -288,6 +288,7 @@ impl AgentTurnExecutionPort for NoopTurnPort {
             turn_id: "turn-test".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            diagnostics: AgentTurnDiagnostics::default(),
         })
     }
 }
@@ -316,6 +317,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id: "turn-recorded".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            diagnostics: AgentTurnDiagnostics::default(),
         })
     }
 }

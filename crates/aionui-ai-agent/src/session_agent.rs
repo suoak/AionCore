@@ -3213,6 +3213,7 @@ fn spawn_event_pump(
         // gets a diagnostic Tip so the user isn't left staring at an empty bubble. Set as
         // events are observed, reset at the per-turn terminal (with `tool_output`/`tool_name`).
         let mut saw_visible_output = false;
+        let mut saw_actionable_output = false;
         // Did the CURRENT turn already reach a terminal `TurnResult`? Mirrors the
         // reducer's `Running{terminal_result_seen}` flag. The pump consumes RAW
         // pre-reducer events, so to classify a `Detached` the way the reducer's
@@ -3352,6 +3353,7 @@ fn spawn_event_pump(
             if let SessionEvent::ToolOutputDelta { item_id, text } = &env.event {
                 // Streamed tool stdout is user-visible output — this turn is not blank.
                 saw_visible_output = true;
+                saw_actionable_output = true;
                 let acc = tool_output.entry(item_id.clone()).or_default();
                 acc.push_str(text);
                 let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
@@ -3579,6 +3581,7 @@ fn spawn_event_pump(
                             tool_output.clear();
                             tool_name.clear();
                             saw_visible_output = false;
+                            saw_actionable_output = false;
                             // Idempotent clean-converge shared with the watchdog kill
                             // path: sets status Finished + broadcasts the Finish that
                             // drives relay break → turn release → `cancelling` cleared.
@@ -3737,9 +3740,18 @@ fn spawn_event_pump(
                         outcome,
                         ..
                     } = &env.event
-                        && !saw_visible_output
                     {
-                        pending_empty_turn_tip = empty_turn_tip(outcome);
+                        let max_tokens_without_action = matches!(
+                            outcome,
+                            aionui_session::TurnOutcome::Completed {
+                                stop_reason: aionui_session::StopReason::Truncated(
+                                    aionui_session::TruncationKind::MaxTokens
+                                ),
+                            }
+                        ) && !saw_actionable_output;
+                        if !saw_visible_output || max_tokens_without_action {
+                            pending_empty_turn_tip = empty_turn_tip(outcome);
+                        }
                     }
                     // Live tool-output accumulators are per-turn; the authoritative
                     // full output already rode each ToolResult. Drop them so a long
@@ -3749,8 +3761,9 @@ fn spawn_event_pump(
                     // name, or the card re-renders nameless.
                     tool_output.retain(|call_id, _| open_tools.contains_key(call_id));
                     tool_name.retain(|call_id, _| open_tools.contains_key(call_id));
-                    // Reset the per-turn visibility flag for the next turn.
+                    // Reset the per-turn visibility flags for the next turn.
                     saw_visible_output = false;
+                    saw_actionable_output = false;
                 }
                 // Learn the CLI-assigned session id so send_message (Start) and the
                 // Finish stamping below carry it, matching the ACP path.
@@ -3795,6 +3808,9 @@ fn spawn_event_pump(
                 // definition matches the relay's own notion of visible output.
                 if event_is_user_visible_output(&ev) {
                     saw_visible_output = true;
+                }
+                if event_is_actionable_output(&ev) {
+                    saw_actionable_output = true;
                 }
                 // The pump already closed this turn with a synthetic Finish (cancel
                 // drain above); a real terminal trailing it in the interrupt-vs-
@@ -4831,6 +4847,23 @@ fn event_is_user_visible_output(event: &AgentStreamEvent) -> bool {
             | AgentStreamEvent::Permission(_)
             | AgentStreamEvent::AcpPermission(_)
     )
+}
+
+/// Whether an event counts as actionable output (reply text, tool call, plan,
+/// or permission request). Excludes `Thinking` so a turn that spends its entire
+/// `max_tokens` budget mid-thought without replying or calling tools still
+/// surfaces `ACP_EMPTY_TURN_MAX_TOKENS`.
+fn event_is_actionable_output(event: &AgentStreamEvent) -> bool {
+    match event {
+        AgentStreamEvent::Text(data) => !data.content.trim().is_empty(),
+        AgentStreamEvent::ToolCall(_)
+        | AgentStreamEvent::AcpToolCall(_)
+        | AgentStreamEvent::ToolGroup(_)
+        | AgentStreamEvent::Plan(_)
+        | AgentStreamEvent::Permission(_)
+        | AgentStreamEvent::AcpPermission(_) => true,
+        _ => false,
+    }
     // Deliberately absent: WorkflowProgress. It is an out-of-band refresh of a
     // card the turn already produced, not the turn saying something — counting it
     // would suppress the blank-reply tip on a turn that only launched a workflow
@@ -7121,6 +7154,25 @@ mod translate_tests {
             FinishEventData::default()
         )));
         assert!(!event_is_user_visible_output(&AgentStreamEvent::SegmentBreak));
+        assert!(!event_is_actionable_output(&AgentStreamEvent::Thinking(
+            ThinkingEventData {
+                content: "reasoning...".into(),
+                subject: None,
+                duration: None,
+                status: Some("thinking".into()),
+            }
+        )));
+        assert!(!event_is_actionable_output(&AgentStreamEvent::Text(TextEventData {
+            content: "   \n\t ".into(),
+        })));
+        assert!(event_is_actionable_output(&AgentStreamEvent::Text(TextEventData {
+            content: "delegating task".into(),
+        })));
+        assert!(event_is_actionable_output(&tool_call(
+            "c1",
+            "team_task_create",
+            ToolCallStatus::Running,
+        )));
     }
 }
 
