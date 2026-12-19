@@ -35,6 +35,9 @@ use async_trait::async_trait;
 
 use crate::error::AgentError;
 use crate::services::codex_account::CodexAccountService;
+use crate::services::provider_account_adapters::{
+    AntigravityCliAdapter, ClaudeCliAdapter, CodexAdapter, GrokCliAdapter,
+};
 use crate::services::provider_health::ProviderHealthCheckService;
 
 pub const SYS_CODEX_ID: &str = "sys:codex";
@@ -128,85 +131,6 @@ pub trait ProviderAccountAdapter: Send + Sync {
 }
 
 /// Adapter for Codex system-default account delegating to CodexAccountService.
-struct CodexSystemAdapter {
-    codex_account: Arc<CodexAccountService>,
-}
-
-#[async_trait]
-impl ProviderAccountAdapter for CodexSystemAdapter {
-    async fn view(&self, ctx: &ProviderAccountContext) -> Result<ProviderAccountView, AgentError> {
-        match self.codex_account.view().await {
-            Ok(codex_view) => Ok(project_codex_view(ctx, codex_view)),
-            Err(err) => Ok(project_codex_unavailable(ctx, &err)),
-        }
-    }
-
-    async fn refresh(&self, ctx: &ProviderAccountContext) -> Result<ProviderAccountView, AgentError> {
-        match self.codex_account.refresh().await {
-            Ok(codex_view) => Ok(project_codex_view(ctx, codex_view)),
-            Err(err) => Ok(project_codex_unavailable(ctx, &err)),
-        }
-    }
-
-    async fn login_start(&self, ctx: &ProviderAccountContext) -> Result<ProviderAccountLoginResponse, AgentError> {
-        let started = self.codex_account.start_chatgpt_login().await?;
-        Ok(ProviderAccountLoginResponse {
-            account_id: ctx.id.clone(),
-            login_id: started.account.active_login.map(|l| l.login_id),
-            auth_url: Some(started.authorization_url),
-            device_code: None,
-            status: "waiting".to_owned(),
-        })
-    }
-
-    async fn login_cancel(&self, ctx: &ProviderAccountContext) -> Result<ProviderAccountView, AgentError> {
-        let codex_view = self.codex_account.cancel_login().await?;
-        Ok(project_codex_view(ctx, codex_view))
-    }
-
-    async fn logout(&self, ctx: &ProviderAccountContext) -> Result<ProviderAccountView, AgentError> {
-        let codex_view = self.codex_account.logout().await?;
-        Ok(project_codex_view(ctx, codex_view))
-    }
-
-    async fn test_connection(
-        &self,
-        ctx: &ProviderAccountContext,
-        _model: Option<&str>,
-    ) -> Result<TestProviderAccountResponse, AgentError> {
-        let projected = match self.codex_account.refresh().await {
-            Ok(codex_view) => project_codex_view(ctx, codex_view),
-            Err(err) => project_codex_unavailable(ctx, &err),
-        };
-        let ok = projected.auth_state == ProviderAccountAuthState::SignedIn;
-        let status = match projected.auth_state {
-            ProviderAccountAuthState::SignedIn => "ok",
-            ProviderAccountAuthState::SignedOut => "signed_out",
-            ProviderAccountAuthState::Authenticating => "authenticating",
-            ProviderAccountAuthState::CliNotInstalled => "cli_not_installed",
-            ProviderAccountAuthState::Error => "error",
-            _ => "unknown",
-        }
-        .to_owned();
-        let message = if ok {
-            "Codex account is signed in and reachable.".to_owned()
-        } else if let Some(first_warn) = projected.warnings.first() {
-            first_warn.clone()
-        } else {
-            format!("Codex account status is '{status}'.")
-        };
-        Ok(TestProviderAccountResponse {
-            account_id: ctx.id.clone(),
-            ok,
-            status,
-            latency_ms: None,
-            message,
-            model: None,
-        })
-    }
-}
-
-/// Adapter for API-key accounts referencing a row in providers.
 struct ApiKeyAdapter {
     health_checker: Arc<ProviderHealthCheckService>,
     encryption_key: [u8; 32],
@@ -428,7 +352,10 @@ pub struct ProviderAccountService {
     account_repo: Arc<dyn IProviderAccountRepository>,
     provider_repo: Arc<dyn IProviderRepository>,
     provider_service: Arc<ProviderService>,
-    codex_adapter: CodexSystemAdapter,
+    codex_adapter: CodexAdapter,
+    claude_adapter: ClaudeCliAdapter,
+    antigravity_adapter: AntigravityCliAdapter,
+    grok_adapter: GrokCliAdapter,
     api_key_adapter: ApiKeyAdapter,
     unsupported_cli_adapter: UnsupportedCliAdapter,
     managed_root: PathBuf,
@@ -453,7 +380,10 @@ impl ProviderAccountService {
             account_repo,
             provider_repo,
             provider_service,
-            codex_adapter: CodexSystemAdapter { codex_account },
+            codex_adapter: CodexAdapter::new(codex_account, managed_root.clone()),
+            claude_adapter: ClaudeCliAdapter::new(managed_root.clone()),
+            antigravity_adapter: AntigravityCliAdapter::new(),
+            grok_adapter: GrokCliAdapter::new(managed_root.clone()),
             api_key_adapter: ApiKeyAdapter {
                 health_checker,
                 encryption_key,
@@ -852,11 +782,13 @@ impl ProviderAccountService {
 
         self.account_repo.delete(user_id, &row.id).await.map_err(map_db_error)?;
 
-        // Safely remove isolated managed directory only if it is strictly inside managed_root.
-        if row.kind == ProviderAccountKind::CliManaged.as_str()
-            && let Some(home_dir) = row.home_dir.as_deref()
-        {
-            safe_remove_managed_dir(&self.managed_root, Path::new(home_dir));
+        if row.kind == ProviderAccountKind::CliManaged.as_str() {
+            if row.backend.as_deref() == Some("codex") {
+                self.codex_adapter.evict_managed(&row.id).await;
+            }
+            if let Some(home_dir) = row.home_dir.as_deref() {
+                safe_remove_managed_dir(&self.managed_root, Path::new(home_dir));
+            }
         }
 
         if delete_provider
@@ -945,8 +877,13 @@ impl ProviderAccountService {
     fn adapter_for(&self, ctx: &ProviderAccountContext) -> &dyn ProviderAccountAdapter {
         match ctx.kind {
             ProviderAccountKind::ApiKey => &self.api_key_adapter,
-            ProviderAccountKind::CliSystem if ctx.backend.as_deref() == Some("codex") => &self.codex_adapter,
-            ProviderAccountKind::CliSystem | ProviderAccountKind::CliManaged => &self.unsupported_cli_adapter,
+            ProviderAccountKind::CliSystem | ProviderAccountKind::CliManaged => match ctx.backend.as_deref() {
+                Some("codex") => &self.codex_adapter,
+                Some("claude") => &self.claude_adapter,
+                Some("antigravity") => &self.antigravity_adapter,
+                Some("grok") => &self.grok_adapter,
+                _ => &self.unsupported_cli_adapter,
+            },
         }
     }
 
@@ -1054,6 +991,132 @@ impl ProviderAccountService {
     }
 }
 
+/// Resolved active provider account environment variables for session/agent launch.
+///
+/// When `cli_system` (or no explicit selection) is active, `env_vars` is empty and
+/// `overrides_cc_switch` is `false`, preserving 100% of existing system-CLI and
+/// `cc-switch` behavior.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedProviderAccountEnv {
+    /// Isolated home/config env vars to inject (e.g. `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`).
+    pub env_vars: Vec<(String, String)>,
+    /// True when an explicit managed Claude account is active and takes priority over `cc-switch`.
+    pub overrides_cc_switch: bool,
+    /// Active managed account ID (for structured logging only; never secrets).
+    pub account_id: Option<String>,
+}
+
+/// Maps a CLI backend name to the official isolated home/config env var name.
+pub fn isolated_home_env_var_for_backend(backend: &str) -> Option<&'static str> {
+    match backend.trim().to_ascii_lowercase().as_str() {
+        "codex" => Some("CODEX_HOME"),
+        "claude" => Some("CLAUDE_CONFIG_DIR"),
+        "grok" => Some("GROK_HOME"),
+        _ => None,
+    }
+}
+
+/// Resolves the active provider account environment variables for a session launch.
+///
+/// Fail-safe: on missing selection, `cli_system`, DB error, or invalid/escaped path,
+/// returns an empty `ResolvedProviderAccountEnv` so session startup never injects an
+/// untrusted path and never breaks existing system-default flows.
+pub async fn resolve_active_account_env(
+    account_repo: &dyn IProviderAccountRepository,
+    data_dir: &Path,
+    user_id: &str,
+    backend: &str,
+) -> ResolvedProviderAccountEnv {
+    let normalized_backend = backend.trim().to_ascii_lowercase();
+    let Some(env_var_name) = isolated_home_env_var_for_backend(&normalized_backend) else {
+        return ResolvedProviderAccountEnv::default();
+    };
+
+    let selection = match account_repo.get_selection(user_id, &normalized_backend).await {
+        Ok(Some(sel)) => sel,
+        Ok(None) => return ResolvedProviderAccountEnv::default(),
+        Err(err) => {
+            tracing::warn!(
+                user_id = %user_id,
+                backend = %normalized_backend,
+                error = %err,
+                "provider_accounts: failed to query active account selection; falling back to system default"
+            );
+            return ResolvedProviderAccountEnv::default();
+        }
+    };
+
+    if is_system_account_id(&selection.account_id) {
+        return ResolvedProviderAccountEnv::default();
+    }
+
+    let row = match account_repo.find_by_id(user_id, &selection.account_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return ResolvedProviderAccountEnv::default(),
+        Err(err) => {
+            tracing::warn!(
+                user_id = %user_id,
+                backend = %normalized_backend,
+                account_id = %selection.account_id,
+                error = %err,
+                "provider_accounts: failed to load selected account; falling back to system default"
+            );
+            return ResolvedProviderAccountEnv::default();
+        }
+    };
+
+    if row.kind != ProviderAccountKind::CliManaged.as_str()
+        || row.backend.as_deref() != Some(normalized_backend.as_str())
+    {
+        return ResolvedProviderAccountEnv::default();
+    }
+
+    let managed_root = data_dir.join(MANAGED_ACCOUNTS_DIR_NAME);
+    let expected_dir = match validate_managed_home_dir(&managed_root, &row.id) {
+        Ok(dir) => dir,
+        Err(err) => {
+            tracing::warn!(
+                account_id = %row.id,
+                error = %err,
+                "provider_accounts: rejecting invalid managed home dir during session env resolution"
+            );
+            return ResolvedProviderAccountEnv::default();
+        }
+    };
+
+    if let Some(stored) = row.home_dir.as_deref()
+        && Path::new(stored) != expected_dir.as_path()
+    {
+        tracing::warn!(
+            account_id = %row.id,
+            "provider_accounts: stored managed home_dir does not match expected isolated path; ignoring"
+        );
+        return ResolvedProviderAccountEnv::default();
+    }
+
+    if expected_dir.exists() && managed_root.exists() {
+        let Ok(canonical_root) = std::fs::canonicalize(&managed_root) else {
+            return ResolvedProviderAccountEnv::default();
+        };
+        let Ok(canonical_dir) = std::fs::canonicalize(&expected_dir) else {
+            return ResolvedProviderAccountEnv::default();
+        };
+        if canonical_dir.parent() != Some(canonical_root.as_path()) {
+            tracing::warn!(
+                account_id = %row.id,
+                "provider_accounts: managed home_dir escapes managed root via symlink; ignoring"
+            );
+            return ResolvedProviderAccountEnv::default();
+        }
+    }
+
+    ResolvedProviderAccountEnv {
+        env_vars: vec![(env_var_name.to_owned(), expected_dir.to_string_lossy().into_owned())],
+        overrides_cc_switch: normalized_backend == "claude",
+        account_id: Some(row.id),
+    }
+}
+
 /// Normalizes provider aliases into canonical provider IDs.
 pub fn normalize_provider_id(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -1091,8 +1154,8 @@ fn provider_capabilities(provider: &str) -> ProviderCapabilitiesView {
         "anthropic" | "xai" => ProviderCapabilitiesView {
             can_add_managed: true,
             can_add_api_key: true,
-            can_login: false,
-            can_logout: false,
+            can_login: true,
+            can_logout: true,
             can_switch: true,
             can_test: true,
             multi_account_mode: ProviderMultiAccountMode::IsolatedHome,
@@ -1100,10 +1163,10 @@ fn provider_capabilities(provider: &str) -> ProviderCapabilitiesView {
         "google_antigravity" => ProviderCapabilitiesView {
             can_add_managed: false,
             can_add_api_key: false,
-            can_login: false,
-            can_logout: false,
+            can_login: true,
+            can_logout: true,
             can_switch: false,
-            can_test: false,
+            can_test: true,
             multi_account_mode: ProviderMultiAccountMode::SingleMachine,
         },
         _ => ProviderCapabilitiesView {
@@ -1210,7 +1273,7 @@ fn safe_remove_managed_dir(managed_root: &Path, target: &Path) {
     }
 }
 
-fn project_codex_unavailable(ctx: &ProviderAccountContext, err: &AgentError) -> ProviderAccountView {
+pub(crate) fn project_codex_unavailable(ctx: &ProviderAccountContext, err: &AgentError) -> ProviderAccountView {
     let cli_installed = aionui_runtime::resolve_command_path("codex").is_some();
     let msg = err.public_message();
     let auth_state = if !cli_installed || msg.contains("RUNTIME_UNAVAILABLE") {
@@ -1250,7 +1313,7 @@ fn project_codex_unavailable(ctx: &ProviderAccountContext, err: &AgentError) -> 
     }
 }
 
-fn project_codex_view(ctx: &ProviderAccountContext, codex: CodexAccountView) -> ProviderAccountView {
+pub(crate) fn project_codex_view(ctx: &ProviderAccountContext, codex: CodexAccountView) -> ProviderAccountView {
     let auth_state = match codex.account.auth_state {
         CodexAuthState::SignedIn => ProviderAccountAuthState::SignedIn,
         CodexAuthState::SignedOut => ProviderAccountAuthState::SignedOut,
@@ -1325,7 +1388,7 @@ fn project_codex_view(ctx: &ProviderAccountContext, codex: CodexAccountView) -> 
         base_url: None,
         plan: codex.account.plan_type,
         cli_installed,
-        cli_version: None,
+        cli_version: codex.installed_version,
         models_available: Vec::new(),
         quota,
         health: None,
@@ -1703,20 +1766,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_cli_login_returns_coded_unsupported_error() {
+    async fn api_key_login_returns_coded_unsupported_error() {
         let (svc, _prov_repo, _tmp) = build_test_service().await;
-        let err = svc.login_start("user-1", SYS_CLAUDE_ID).await.unwrap_err();
+        let created = svc
+            .create(
+                "user-1",
+                CreateProviderAccountRequest {
+                    provider: "openai".to_owned(),
+                    kind: ProviderAccountKind::ApiKey,
+                    backend: None,
+                    label: "OpenAI Test".to_owned(),
+                    provider_ref_id: None,
+                    api_key_config: Some(CreateProviderRequest {
+                        id: None,
+                        platform: "openai".to_owned(),
+                        name: "OpenAI Test".to_owned(),
+                        base_url: "https://api.openai.com/v1".to_owned(),
+                        api_key: "sk-test-1234567890".to_owned(),
+                        models: vec!["gpt-4.1".to_owned()],
+                        enabled: true,
+                        capabilities: Vec::new(),
+                        context_limit: None,
+                        model_protocols: None,
+                        model_enabled: None,
+                        model_health: None,
+                        model_settings: Default::default(),
+                        bedrock_config: None,
+                        is_full_url: false,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let err = svc.login_start("user-1", &created.id).await.unwrap_err();
         assert!(matches!(
             err,
-            AgentError::Unsupported { ref backend, ref operation, .. }
-            if backend == "claude" && operation == "login"
+            AgentError::Unsupported { ref operation, .. } if operation == "login"
         ));
 
-        let err_logout = svc.logout("user-1", SYS_GROK_ID).await.unwrap_err();
+        let err_logout = svc.logout("user-1", &created.id).await.unwrap_err();
         assert!(matches!(
             err_logout,
-            AgentError::Unsupported { ref backend, ref operation, .. }
-            if backend == "grok" && operation == "logout"
+            AgentError::Unsupported { ref operation, .. } if operation == "logout"
         ));
     }
 
@@ -1759,5 +1850,96 @@ mod tests {
         assert_eq!(created.masked_api_key.as_deref(), Some("xai…7788"));
         let serialized = serde_json::to_string(&created).unwrap();
         assert!(!serialized.contains(secret));
+    }
+
+    #[tokio::test]
+    async fn resolve_active_account_env_handles_system_managed_switch_and_tampered_paths() {
+        let (svc, _prov_repo, tmp) = build_test_service().await;
+        let data_dir = tmp.path();
+
+        let sys_claude = resolve_active_account_env(svc.account_repo.as_ref(), data_dir, "user-1", "claude").await;
+        assert!(sys_claude.env_vars.is_empty());
+        assert!(!sys_claude.overrides_cc_switch);
+
+        let claude_acct = svc
+            .create(
+                "user-1",
+                CreateProviderAccountRequest {
+                    provider: "claude".to_owned(),
+                    kind: ProviderAccountKind::CliManaged,
+                    backend: None,
+                    label: "Claude Managed".to_owned(),
+                    provider_ref_id: None,
+                    api_key_config: None,
+                },
+            )
+            .await
+            .unwrap();
+        svc.activate("user-1", &claude_acct.id).await.unwrap();
+
+        let resolved_claude = resolve_active_account_env(svc.account_repo.as_ref(), data_dir, "user-1", "claude").await;
+        assert_eq!(
+            resolved_claude.env_vars,
+            vec![(
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                svc.managed_root().join(&claude_acct.id).to_string_lossy().into_owned()
+            )]
+        );
+        assert!(resolved_claude.overrides_cc_switch);
+
+        svc.activate("user-1", SYS_CLAUDE_ID).await.unwrap();
+        let reverted = resolve_active_account_env(svc.account_repo.as_ref(), data_dir, "user-1", "claude").await;
+        assert!(reverted.env_vars.is_empty());
+        assert!(!reverted.overrides_cc_switch);
+
+        let codex_acct = svc
+            .create(
+                "user-1",
+                CreateProviderAccountRequest {
+                    provider: "codex".to_owned(),
+                    kind: ProviderAccountKind::CliManaged,
+                    backend: None,
+                    label: "Codex Managed".to_owned(),
+                    provider_ref_id: None,
+                    api_key_config: None,
+                },
+            )
+            .await
+            .unwrap();
+        svc.activate("user-1", &codex_acct.id).await.unwrap();
+        let resolved_codex = resolve_active_account_env(svc.account_repo.as_ref(), data_dir, "user-1", "codex").await;
+        assert_eq!(
+            resolved_codex.env_vars,
+            vec![(
+                "CODEX_HOME".to_owned(),
+                svc.managed_root().join(&codex_acct.id).to_string_lossy().into_owned()
+            )]
+        );
+        assert!(!resolved_codex.overrides_cc_switch);
+
+        let grok_acct = svc
+            .create(
+                "user-1",
+                CreateProviderAccountRequest {
+                    provider: "grok".to_owned(),
+                    kind: ProviderAccountKind::CliManaged,
+                    backend: None,
+                    label: "Grok Managed".to_owned(),
+                    provider_ref_id: None,
+                    api_key_config: None,
+                },
+            )
+            .await
+            .unwrap();
+        svc.activate("user-1", &grok_acct.id).await.unwrap();
+        let resolved_grok = resolve_active_account_env(svc.account_repo.as_ref(), data_dir, "user-1", "grok").await;
+        assert_eq!(
+            resolved_grok.env_vars,
+            vec![(
+                "GROK_HOME".to_owned(),
+                svc.managed_root().join(&grok_acct.id).to_string_lossy().into_owned()
+            )]
+        );
+        assert!(!resolved_grok.overrides_cc_switch);
     }
 }

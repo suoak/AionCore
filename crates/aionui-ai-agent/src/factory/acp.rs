@@ -124,6 +124,18 @@ pub(super) async fn build(
             &meta,
         )
         .await;
+        let provider_account_env = match deps.provider_account_repo.as_ref() {
+            Some(repo) => {
+                crate::services::provider_account::resolve_active_account_env(
+                    repo.as_ref(),
+                    &deps.data_dir,
+                    &ctx.user_id,
+                    backend_label,
+                )
+                .await
+            }
+            None => Default::default(),
+        };
         let instance = crate::session_agent::build_session_instance(
             backend_label,
             crate::session_agent::SessionBuildInputs {
@@ -158,6 +170,7 @@ pub(super) async fn build(
                 // claude/codex gate permissions through their own CLI flags, not
                 // through an installed hook file.
                 permission_hook_body: None,
+                provider_account_env,
             },
             deps.session_spawner.clone(),
         )
@@ -189,6 +202,18 @@ pub(super) async fn build(
         deps.broadcaster.clone(),
     )
     .await?;
+    let acp_provider_account_env = match (deps.provider_account_repo.as_ref(), meta.backend.as_deref()) {
+        (Some(repo), Some(backend)) => {
+            crate::services::provider_account::resolve_active_account_env(
+                repo.as_ref(),
+                &deps.data_dir,
+                &ctx.user_id,
+                backend,
+            )
+            .await
+        }
+        _ => Default::default(),
+    };
     apply_acp_launch_policy(
         &mut command_spec,
         AcpLaunchPolicyInput {
@@ -196,6 +221,7 @@ pub(super) async fn build(
             config: &config,
             session_snapshot: build_context.session_snapshot.as_ref(),
             runtime_env: &ctx.runtime_env,
+            provider_account_env: Some(&acp_provider_account_env),
         },
     );
 

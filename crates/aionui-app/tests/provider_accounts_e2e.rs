@@ -263,55 +263,123 @@ async fn managed_account_crud_activate_and_system_default_guards() {
 }
 
 #[tokio::test]
-async fn unsupported_backend_login_returns_501_coded_error_and_codex_delegates() {
+async fn all_four_cli_backends_report_live_capabilities_and_api_key_login_returns_501() {
     let (mut app, services) = build_app().await;
     let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
 
-    // Claude login/logout/cancel return coded 501 UNSUPPORTED in PR 1.
+    let list_json = body_json(
+        app.clone()
+            .oneshot(get_with_token("/api/provider-accounts", &token))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let groups = list_json["data"]["groups"].as_array().unwrap();
+    for prov in ["openai", "anthropic", "xai", "google_antigravity"] {
+        let g = groups.iter().find(|g| g["provider"] == prov).unwrap();
+        assert_eq!(g["capabilities"]["can_login"], true, "{prov} can_login");
+        assert_eq!(g["capabilities"]["can_logout"], true, "{prov} can_logout");
+        assert_eq!(g["capabilities"]["can_test"], true, "{prov} can_test");
+    }
+    let agy_group = groups.iter().find(|g| g["provider"] == "google_antigravity").unwrap();
+    assert_eq!(agy_group["capabilities"]["can_add_managed"], false);
+    assert_eq!(agy_group["capabilities"]["can_switch"], false);
+
+    let prov_resp = app
+        .clone()
+        .oneshot(json_with_token(
+            "POST",
+            "/api/providers",
+            json!({
+                "platform": "xai",
+                "name": "xAI Key",
+                "base_url": "https://api.x.ai/v1",
+                "api_key": "xai-secret-key-for-501-check",
+                "models": ["grok-3"],
+                "enabled": true
+            }),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    let prov_id = body_json(prov_resp).await["data"]["id"].as_str().unwrap().to_owned();
     for suffix in ["login", "login/cancel", "logout"] {
         let resp = app
             .clone()
             .oneshot(json_with_token(
                 "POST",
-                &format!("/api/provider-accounts/sys:claude/{suffix}"),
+                &format!("/api/provider-accounts/apikey:{prov_id}/{suffix}"),
                 json!({}),
                 &token,
                 &csrf,
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "endpoint {suffix}");
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "apikey {suffix}");
         let body = body_json(resp).await;
         assert_eq!(body["success"], false);
         assert_eq!(body["code"], "UNSUPPORTED");
     }
 
-    // Codex refresh & test delegate cleanly without 500/panic even when codex binary is not installed.
-    let refresh_resp = app
-        .clone()
-        .oneshot(json_with_token(
-            "POST",
-            "/api/provider-accounts/sys:codex/refresh",
-            json!({}),
-            &token,
-            &csrf,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(refresh_resp.status(), StatusCode::OK);
+    for sys_id in ["sys:codex", "sys:claude", "sys:antigravity", "sys:grok"] {
+        let refresh_resp = app
+            .clone()
+            .oneshot(json_with_token(
+                "POST",
+                &format!("/api/provider-accounts/{sys_id}/refresh"),
+                json!({}),
+                &token,
+                &csrf,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refresh_resp.status(), StatusCode::OK, "refresh {sys_id}");
 
-    let test_resp = app
+        let test_resp = app
+            .clone()
+            .oneshot(json_with_token(
+                "POST",
+                &format!("/api/provider-accounts/{sys_id}/test"),
+                json!({}),
+                &token,
+                &csrf,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(test_resp.status(), StatusCode::OK, "test {sys_id}");
+        let test_body = body_json(test_resp).await;
+        assert_eq!(test_body["data"]["account_id"], sys_id);
+    }
+
+    let created_codex = body_json(
+        app.clone()
+            .oneshot(json_with_token(
+                "POST",
+                "/api/provider-accounts",
+                json!({
+                    "provider": "codex",
+                    "kind": "cli_managed",
+                    "label": "Codex Isolated"
+                }),
+                &token,
+                &csrf,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let codex_id = created_codex["data"]["id"].as_str().unwrap().to_owned();
+    let codex_refresh = app
         .clone()
         .oneshot(json_with_token(
             "POST",
-            "/api/provider-accounts/sys:codex/test",
+            &format!("/api/provider-accounts/{codex_id}/refresh"),
             json!({}),
             &token,
             &csrf,
         ))
         .await
         .unwrap();
-    assert_eq!(test_resp.status(), StatusCode::OK);
-    let test_body = body_json(test_resp).await;
-    assert_eq!(test_body["data"]["account_id"], "sys:codex");
+    assert_eq!(codex_refresh.status(), StatusCode::OK);
 }
