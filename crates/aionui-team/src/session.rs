@@ -309,6 +309,11 @@ impl TeamSession {
         &self.team_run_manager
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_member_runtime_ready_for_test(&self, slot_id: &str) {
+        self.member_runtimes.seed_ready(slot_id);
+    }
+
     pub(crate) fn work_coordinator(&self) -> &Arc<SlotWorkCoordinator> {
         &self.work_coordinator
     }
@@ -653,6 +658,72 @@ impl TeamSession {
                 work_item_id = %work_item_id,
                 error = %error,
                 "leader eval timeline write failed"
+            );
+        }
+    }
+
+    /// Record a failed teammate delivery attempt on the linked work-item
+    /// timeline (`kind=comment`, `author_kind=agent`, authored by the member),
+    /// mirroring the Leader eval write. Best-effort: Lead slots, teams without
+    /// a linked work item, missing service / port → no-op; errors logged.
+    pub(crate) async fn record_member_delivery_failure(
+        &self,
+        slot_id: &str,
+        classification: &str,
+        message_count: usize,
+        attempt: u8,
+        exhausted: bool,
+    ) {
+        let agent = match self.scheduler.get_agent(slot_id).await {
+            Ok(agent) => agent,
+            Err(error) => {
+                tracing::debug!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    error = %error,
+                    "member delivery failure timeline skipped: agent lookup failed"
+                );
+                return;
+            }
+        };
+        if agent.role == TeammateRole::Lead {
+            return;
+        }
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
+        let work_item_id = match service.team_work_item_id(self.team_id()).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(
+                    team_id = %self.team.id,
+                    error = %error,
+                    "member delivery failure timeline skipped: work_item lookup failed"
+                );
+                return;
+            }
+        };
+        let Some(port) = service.board_timeline_port() else {
+            return;
+        };
+        let body =
+            build_member_delivery_failure_body(&agent.name, slot_id, classification, message_count, attempt, exhausted);
+        let author = agent
+            .assistant_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slot_id);
+        if let Err(error) = port
+            .append_leader_eval_comment(self.user_id(), &work_item_id, author, &body)
+            .await
+        {
+            tracing::warn!(
+                team_id = %self.team.id,
+                work_item_id = %work_item_id,
+                slot_id,
+                error = %error,
+                "member delivery failure timeline write failed"
             );
         }
     }
@@ -2550,6 +2621,46 @@ pub(crate) fn build_leader_eval_body(agents: &[TeamAgent], tasks: &[TeamTask]) -
     lines.join("\n")
 }
 
+/// Plain-text body for a teammate delivery failure on the work-item timeline.
+/// Starts with `成员投递失败：` so clients can label it like Leader evals.
+pub(crate) fn build_member_delivery_failure_body(
+    member_name: &str,
+    slot_id: &str,
+    classification: &str,
+    message_count: usize,
+    attempt: u8,
+    exhausted: bool,
+) -> String {
+    use crate::work_coordinator::MAX_MESSAGE_DELIVERY_FAILURES;
+    let reason = match classification {
+        "turn_start_failed" => "回合启动失败",
+        "turn_failed" => "回合执行失败",
+        other => other,
+    };
+    let member = if member_name.trim().is_empty() || member_name == slot_id {
+        slot_id.to_owned()
+    } else {
+        format!("{member_name}（{slot_id}）")
+    };
+    let mut lines = vec![
+        "成员投递失败：".to_owned(),
+        format!("成员：{member}"),
+        format!("原因：{reason}"),
+    ];
+    if message_count > 0 {
+        let attempt = attempt.max(1);
+        lines.push(format!(
+            "消息：{message_count} 条（第 {attempt}/{MAX_MESSAGE_DELIVERY_FAILURES} 次投递）"
+        ));
+    }
+    lines.push(if exhausted {
+        "结果：已达重试上限，消息已丢弃，该成员已暂停，需 Leader 或用户介入".to_owned()
+    } else {
+        "结果：消息保留未读，将自动重试".to_owned()
+    });
+    lines.join("\n")
+}
+
 fn truncate_eval_subject(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     let mut out: String = trimmed.chars().take(max_chars).collect();
@@ -2561,7 +2672,7 @@ fn truncate_eval_subject(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod leader_eval_body_tests {
-    use super::{build_leader_eval_body, truncate_eval_subject};
+    use super::{build_leader_eval_body, build_member_delivery_failure_body, truncate_eval_subject};
     use crate::types::{TaskStatus, TeamAgent, TeamTask, TeammateRole, TeammateStatus};
 
     fn agent(slot: &str, name: &str, role: TeammateRole, status: TeammateStatus) -> TeamAgent {
@@ -2629,6 +2740,32 @@ mod leader_eval_body_tests {
     fn truncate_eval_subject_adds_ellipsis() {
         assert_eq!(truncate_eval_subject("abcd", 3), "abc…");
         assert_eq!(truncate_eval_subject("ab", 3), "ab");
+    }
+
+    #[test]
+    fn member_delivery_failure_body_reports_retry() {
+        let body = build_member_delivery_failure_body("Worker", "worker-1", "turn_failed", 2, 1, false);
+        assert_eq!(
+            body,
+            "成员投递失败：\n成员：Worker（worker-1）\n原因：回合执行失败\n消息：2 条（第 1/3 次投递）\n结果：消息保留未读，将自动重试"
+        );
+        assert!(!body.starts_with("本轮评估"), "must not be mistaken for a Leader eval");
+    }
+
+    #[test]
+    fn member_delivery_failure_body_reports_exhaustion() {
+        let body = build_member_delivery_failure_body("worker-1", "worker-1", "turn_start_failed", 1, 3, true);
+        assert!(body.starts_with("成员投递失败："), "{body}");
+        assert!(body.contains("成员：worker-1\n"), "{body}");
+        assert!(body.contains("原因：回合启动失败"), "{body}");
+        assert!(body.contains("第 3/3 次投递"), "{body}");
+        assert!(body.contains("已达重试上限"), "{body}");
+    }
+
+    #[test]
+    fn member_delivery_failure_body_without_mailbox_rows_omits_attempt() {
+        let body = build_member_delivery_failure_body("Worker", "worker-1", "turn_failed", 0, 0, false);
+        assert!(!body.contains("消息："), "{body}");
     }
 }
 
