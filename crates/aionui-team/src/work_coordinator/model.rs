@@ -178,6 +178,9 @@ pub(crate) enum CommitResult {
 pub(crate) struct BatchFailureResult {
     pub(crate) commit_result: CommitResult,
     pub(crate) exhausted_message_ids: Vec<String>,
+    /// Highest delivery-failure count among the messages this batch tried to
+    /// deliver (0 when the batch claimed no mailbox rows).
+    pub(crate) max_failure_count: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+
+use dashmap::DashMap;
 use std::time::Instant;
 
 use aionui_ai_agent::IWorkerTaskManager;
@@ -27,8 +29,8 @@ use crate::message_projection::{
     TeamMessageProjection, TeamProjectionMessageStore, TeamProjectionRequest, TeamProjectionSource, teammate_dedupe_key,
 };
 use crate::ports::{
-    AgentTurnCancellationPort, AgentTurnExecutionPort, NativeSlashCommandPort, NoopNativeSlashCommandPort,
-    SlashCommandRecognition,
+    AgentTurnCancellationPort, AgentTurnExecutionPort, AgentTurnRequest, AgentTurnSource, NativeSlashCommandPort,
+    NoopNativeSlashCommandPort, SlashCommandRecognition,
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
 use crate::prompts::{build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload};
@@ -134,6 +136,12 @@ pub struct TeamSession {
     /// `TeamSession`, even for the same team id.
     member_runtimes: Arc<MemberRuntimeRegistry>,
     prompt_dump: TeamPromptDumpConfig,
+    /// Reads the persisted per-conversation context usage for the leader's
+    /// proactive compaction check. None (the default) disables the check.
+    context_usage_port: Option<Arc<dyn crate::ports::ConversationContextUsagePort>>,
+    /// Per-leader-slot memory bounding proactive compaction (one attempt per
+    /// threshold crossing, plus a minimum interval).
+    proactive_compact_gates: DashMap<String, crate::proactive_compact::ProactiveCompactGate>,
     /// Set after the session lifecycle performs its system recovery mailbox scan.
     /// Written by `try_start_recovery_drain` and read by later scan attempts so
     /// ordinary event-loop notifications cannot repeatedly create recovery runs.
@@ -143,6 +151,144 @@ pub struct TeamSession {
 }
 
 impl TeamSession {
+    /// Proactive leader compaction: before a leader wake turn runs, compact the
+    /// leader conversation when its latest persisted context occupancy is at or
+    /// above the threshold. Strictly leader-only, bounded by the per-slot gate,
+    /// and fail-safe: every failure is logged and the wake proceeds unchanged.
+    ///
+    /// The compact turn runs inside the slot's own event loop, before the wake
+    /// batch is dispatched, so it can never overlap another turn of this slot
+    /// and never touches the mailbox, batch, or run bookkeeping. Slash-command
+    /// batches are skipped by the caller.
+    pub(crate) async fn maybe_proactively_compact_leader(&self, slot_id: &str) {
+        use crate::proactive_compact::{ContextOccupancy, PROACTIVE_COMPACT_COMMAND, ProactiveCompactDecision};
+        let Some(usage_port) = self.context_usage_port.as_ref() else {
+            return;
+        };
+        let Ok(agent) = self.scheduler.get_agent(slot_id).await else {
+            return;
+        };
+        if agent.role != TeammateRole::Lead {
+            return;
+        }
+        let usage = match usage_port
+            .load_context_usage(&self.user_id, &agent.conversation_id)
+            .await
+        {
+            Ok(usage) => usage,
+            Err(error) => {
+                tracing::debug!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    conversation_id = %agent.conversation_id,
+                    error = %error,
+                    "leader proactive compact skipped: context usage unreadable"
+                );
+                return;
+            }
+        };
+        let occupancy = usage.as_ref().and_then(ContextOccupancy::from_usage_json);
+        // Gate bookkeeping (re-arming below the threshold) runs for every
+        // reading; the backend catalog is only consulted when a reading is at
+        // or above the threshold, so ordinary wakes pay no catalog lookup.
+        let crosses_threshold = occupancy
+            .and_then(|reading| reading.percent())
+            .is_some_and(|percent| percent >= crate::proactive_compact::PROACTIVE_COMPACT_THRESHOLD_PERCENT);
+        if !crosses_threshold {
+            let mut gate = self.proactive_compact_gates.entry(slot_id.to_owned()).or_default();
+            gate.evaluate(occupancy, std::time::Instant::now());
+            return;
+        }
+        // Only compact when this leader's backend advertises "compact" in its
+        // native slash-command catalog; otherwise "/compact" could be delivered
+        // as ordinary prompt text.
+        match self
+            .slash_command_port
+            .recognize(&agent.conversation_id, PROACTIVE_COMPACT_COMMAND)
+            .await
+        {
+            SlashCommandRecognition::Recognized { .. } => {}
+            other => {
+                info!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    conversation_id = %agent.conversation_id,
+                    backend = %agent.backend,
+                    recognition = ?std::mem::discriminant(&other),
+                    "leader context occupancy is at or above the proactive compact threshold, but the backend does not advertise /compact; skipping"
+                );
+                return;
+            }
+        }
+        let decision = {
+            let mut gate = self.proactive_compact_gates.entry(slot_id.to_owned()).or_default();
+            gate.evaluate(occupancy, std::time::Instant::now())
+        };
+        let percent = match decision {
+            ProactiveCompactDecision::Compact { percent } => percent,
+            ProactiveCompactDecision::Skip(reason) => {
+                tracing::trace!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    ?reason,
+                    "leader proactive compact not needed"
+                );
+                return;
+            }
+        };
+        let used = occupancy.map(|o| o.used).unwrap_or_default();
+        let size = occupancy.and_then(|o| o.size);
+        info!(
+            team_id = %self.team.id,
+            slot_id,
+            conversation_id = %agent.conversation_id,
+            backend = %agent.backend,
+            used,
+            size,
+            percent,
+            "leader context occupancy crossed the proactive compact threshold; compacting before the next wake"
+        );
+        match self
+            .turn_port
+            .run_agent_turn(AgentTurnRequest {
+                team_run_id: None,
+                team_id: self.team.id.clone(),
+                slot_id: slot_id.to_owned(),
+                role: target_role_for(agent.role),
+                conversation_id: agent.conversation_id.clone(),
+                user_id: self.user_id.clone(),
+                content: PROACTIVE_COMPACT_COMMAND.to_owned(),
+                files: Vec::new(),
+                source: AgentTurnSource::Mailbox {
+                    unread_count: 0,
+                    unread_message_ids: Vec::new(),
+                },
+                on_started: None,
+            })
+            .await
+        {
+            Ok(outcome) if outcome.status.is_success() => info!(
+                team_id = %self.team.id,
+                slot_id,
+                turn_id = %outcome.turn_id,
+                "leader proactive compact turn finished"
+            ),
+            Ok(outcome) => warn!(
+                team_id = %self.team.id,
+                slot_id,
+                turn_id = %outcome.turn_id,
+                status = ?outcome.status,
+                "leader proactive compact turn did not complete; continuing with the leader wake"
+            ),
+            Err(error) => warn!(
+                team_id = %self.team.id,
+                slot_id,
+                error = %error,
+                "leader proactive compact turn failed to run; continuing with the leader wake"
+            ),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         team: Team,
@@ -251,6 +397,8 @@ impl TeamSession {
             event_loops,
             member_runtimes,
             prompt_dump,
+            context_usage_port: None,
+            proactive_compact_gates: DashMap::new(),
             recovery_scan_completed: AtomicBool::new(false),
         })
     }
@@ -262,6 +410,14 @@ impl TeamSession {
     #[must_use]
     pub fn with_slash_command_port(mut self, port: Arc<dyn NativeSlashCommandPort>) -> Self {
         self.slash_command_port = port;
+        self
+    }
+
+    /// Inject the persisted context-usage reader that drives the team leader's
+    /// proactive compaction. Without it the check is a no-op.
+    #[must_use]
+    pub fn with_context_usage_port(mut self, port: Arc<dyn crate::ports::ConversationContextUsagePort>) -> Self {
+        self.context_usage_port = Some(port);
         self
     }
 
@@ -307,6 +463,11 @@ impl TeamSession {
 
     pub fn team_run_manager(&self) -> &Arc<TeamRunManager> {
         &self.team_run_manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_member_runtime_ready_for_test(&self, slot_id: &str) {
+        self.member_runtimes.seed_ready(slot_id);
     }
 
     pub(crate) fn work_coordinator(&self) -> &Arc<SlotWorkCoordinator> {
@@ -671,6 +832,72 @@ impl TeamSession {
                 work_item_id = %work_item_id,
                 error = %error,
                 "leader eval timeline write failed"
+            );
+        }
+    }
+
+    /// Record a failed teammate delivery attempt on the linked work-item
+    /// timeline (`kind=comment`, `author_kind=agent`, authored by the member),
+    /// mirroring the Leader eval write. Best-effort: Lead slots, teams without
+    /// a linked work item, missing service / port → no-op; errors logged.
+    pub(crate) async fn record_member_delivery_failure(
+        &self,
+        slot_id: &str,
+        classification: &str,
+        message_count: usize,
+        attempt: u8,
+        exhausted: bool,
+    ) {
+        let agent = match self.scheduler.get_agent(slot_id).await {
+            Ok(agent) => agent,
+            Err(error) => {
+                tracing::debug!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    error = %error,
+                    "member delivery failure timeline skipped: agent lookup failed"
+                );
+                return;
+            }
+        };
+        if agent.role == TeammateRole::Lead {
+            return;
+        }
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
+        let work_item_id = match service.team_work_item_id(self.team_id()).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(
+                    team_id = %self.team.id,
+                    error = %error,
+                    "member delivery failure timeline skipped: work_item lookup failed"
+                );
+                return;
+            }
+        };
+        let Some(port) = service.board_timeline_port() else {
+            return;
+        };
+        let body =
+            build_member_delivery_failure_body(&agent.name, slot_id, classification, message_count, attempt, exhausted);
+        let author = agent
+            .assistant_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slot_id);
+        if let Err(error) = port
+            .append_leader_eval_comment(self.user_id(), &work_item_id, author, &body)
+            .await
+        {
+            tracing::warn!(
+                team_id = %self.team.id,
+                work_item_id = %work_item_id,
+                slot_id,
+                error = %error,
+                "member delivery failure timeline write failed"
             );
         }
     }
@@ -2570,6 +2797,46 @@ pub(crate) fn build_leader_eval_body(agents: &[TeamAgent], tasks: &[TeamTask]) -
     lines.join("\n")
 }
 
+/// Plain-text body for a teammate delivery failure on the work-item timeline.
+/// Starts with `成员投递失败：` so clients can label it like Leader evals.
+pub(crate) fn build_member_delivery_failure_body(
+    member_name: &str,
+    slot_id: &str,
+    classification: &str,
+    message_count: usize,
+    attempt: u8,
+    exhausted: bool,
+) -> String {
+    use crate::work_coordinator::MAX_MESSAGE_DELIVERY_FAILURES;
+    let reason = match classification {
+        "turn_start_failed" => "回合启动失败",
+        "turn_failed" => "回合执行失败",
+        other => other,
+    };
+    let member = if member_name.trim().is_empty() || member_name == slot_id {
+        slot_id.to_owned()
+    } else {
+        format!("{member_name}（{slot_id}）")
+    };
+    let mut lines = vec![
+        "成员投递失败：".to_owned(),
+        format!("成员：{member}"),
+        format!("原因：{reason}"),
+    ];
+    if message_count > 0 {
+        let attempt = attempt.max(1);
+        lines.push(format!(
+            "消息：{message_count} 条（第 {attempt}/{MAX_MESSAGE_DELIVERY_FAILURES} 次投递）"
+        ));
+    }
+    lines.push(if exhausted {
+        "结果：已达重试上限，消息已丢弃，该成员已暂停，需 Leader 或用户介入".to_owned()
+    } else {
+        "结果：消息保留未读，将自动重试".to_owned()
+    });
+    lines.join("\n")
+}
+
 fn truncate_eval_subject(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     let mut out: String = trimmed.chars().take(max_chars).collect();
@@ -2581,7 +2848,7 @@ fn truncate_eval_subject(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod leader_eval_body_tests {
-    use super::{build_leader_eval_body, truncate_eval_subject};
+    use super::{build_leader_eval_body, build_member_delivery_failure_body, truncate_eval_subject};
     use crate::types::{TaskStatus, TeamAgent, TeamTask, TeammateRole, TeammateStatus};
 
     fn agent(slot: &str, name: &str, role: TeammateRole, status: TeammateStatus) -> TeamAgent {
@@ -2649,6 +2916,32 @@ mod leader_eval_body_tests {
     fn truncate_eval_subject_adds_ellipsis() {
         assert_eq!(truncate_eval_subject("abcd", 3), "abc…");
         assert_eq!(truncate_eval_subject("ab", 3), "ab");
+    }
+
+    #[test]
+    fn member_delivery_failure_body_reports_retry() {
+        let body = build_member_delivery_failure_body("Worker", "worker-1", "turn_failed", 2, 1, false);
+        assert_eq!(
+            body,
+            "成员投递失败：\n成员：Worker（worker-1）\n原因：回合执行失败\n消息：2 条（第 1/3 次投递）\n结果：消息保留未读，将自动重试"
+        );
+        assert!(!body.starts_with("本轮评估"), "must not be mistaken for a Leader eval");
+    }
+
+    #[test]
+    fn member_delivery_failure_body_reports_exhaustion() {
+        let body = build_member_delivery_failure_body("worker-1", "worker-1", "turn_start_failed", 1, 3, true);
+        assert!(body.starts_with("成员投递失败："), "{body}");
+        assert!(body.contains("成员：worker-1\n"), "{body}");
+        assert!(body.contains("原因：回合启动失败"), "{body}");
+        assert!(body.contains("第 3/3 次投递"), "{body}");
+        assert!(body.contains("已达重试上限"), "{body}");
+    }
+
+    #[test]
+    fn member_delivery_failure_body_without_mailbox_rows_omits_attempt() {
+        let body = build_member_delivery_failure_body("Worker", "worker-1", "turn_failed", 0, 0, false);
+        assert!(!body.contains("消息："), "{body}");
     }
 }
 
@@ -4904,6 +5197,333 @@ mod tests {
         };
         assert_eq!(batch.mailbox_message_ids, ids);
         assert!(!input.first_message.contains("deferred"));
+        session.stop();
+    }
+
+    // ----- Leader proactive compaction -------------------------------------
+
+    /// Records every turn request; optionally fails the compact turn.
+    #[derive(Default)]
+    struct CompactRecordingTurnPort {
+        calls: Mutex<Vec<(String, String)>>,
+        fail_compact: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::AgentTurnExecutionPort for CompactRecordingTurnPort {
+        async fn run_agent_turn(
+            &self,
+            request: crate::ports::AgentTurnRequest,
+        ) -> Result<crate::ports::AgentTurnOutcome, crate::ports::AgentTurnExecutionError> {
+            if let Some(on_started) = request.on_started.as_ref() {
+                on_started(crate::ports::AgentTurnStarted {
+                    team_run_id: request.team_run_id.clone(),
+                    slot_id: request.slot_id.clone(),
+                    role: request.role.clone(),
+                    conversation_id: request.conversation_id.clone(),
+                    turn_id: "turn-test".into(),
+                })
+                .await;
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((request.conversation_id.clone(), request.content.clone()));
+            if self.fail_compact && request.content == "/compact" {
+                return Err(crate::ports::AgentTurnExecutionError::Failed {
+                    reason: "forced compact failure".into(),
+                });
+            }
+            Ok(crate::ports::AgentTurnOutcome {
+                conversation_id: request.conversation_id,
+                turn_id: "turn-test".into(),
+                status: crate::ports::AgentTurnStatus::Completed,
+                runtime: None,
+            })
+        }
+    }
+
+    impl CompactRecordingTurnPort {
+        fn compact_calls_for(&self, conversation_id: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(conv, content)| conv == conversation_id && content == "/compact")
+                .count()
+        }
+
+        fn total_calls(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    /// Persisted usage per conversation, shaped like Core's stored
+    /// context_usage snapshot.
+    #[derive(Default)]
+    struct FakeUsagePort {
+        usage: Mutex<std::collections::HashMap<String, serde_json::Value>>,
+    }
+
+    impl FakeUsagePort {
+        fn set(&self, conversation_id: &str, used: u64, size: Option<u64>) {
+            let mut value = serde_json::json!({ "used": used });
+            if let Some(size) = size {
+                value["size"] = serde_json::json!(size);
+            }
+            self.usage.lock().unwrap().insert(conversation_id.to_owned(), value);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::ConversationContextUsagePort for FakeUsagePort {
+        async fn load_context_usage(
+            &self,
+            _user_id: &str,
+            conversation_id: &str,
+        ) -> Result<Option<serde_json::Value>, TeamError> {
+            Ok(self.usage.lock().unwrap().get(conversation_id).cloned())
+        }
+    }
+
+    /// Backend slash catalog that advertises (or not) the compact command.
+    struct CompactCatalogPort {
+        advertises_compact: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl NativeSlashCommandPort for CompactCatalogPort {
+        async fn recognize(&self, _conversation_id: &str, content: &str) -> SlashCommandRecognition {
+            if content == "/compact" && self.advertises_compact {
+                SlashCommandRecognition::Recognized {
+                    command: "compact".into(),
+                    source: crate::ports::SlashCatalogSource::Live,
+                }
+            } else {
+                SlashCommandRecognition::NotInCatalog { name: "compact".into() }
+            }
+        }
+    }
+
+    async fn proactive_session(
+        turns: Arc<CompactRecordingTurnPort>,
+        usage: Arc<FakeUsagePort>,
+        advertises_compact: bool,
+    ) -> Arc<TeamSession> {
+        let repo: Arc<dyn ITeamRepository> = Arc::new(MockTeamRepo::new());
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let session = TeamSession::start(
+            make_team(),
+            repo,
+            broadcaster,
+            backend_path(),
+            empty_task_manager(),
+            turns,
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        Arc::new(
+            session
+                .with_slash_command_port(Arc::new(CompactCatalogPort { advertises_compact }))
+                .with_context_usage_port(usage),
+        )
+    }
+
+    #[tokio::test]
+    async fn leader_threshold_crossing_triggers_proactive_compact_once() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+
+        usage.set("c1", 170_000, Some(200_000)); // 85%
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.compact_calls_for("c1"), 1);
+        assert_eq!(
+            turns.calls.lock().unwrap()[0],
+            ("c1".to_owned(), "/compact".to_owned()),
+            "the compact turn is the bare command on the leader conversation"
+        );
+
+        // Occupancy stays high (compact failed to shrink, or the reading is the
+        // stale pre-compact figure): no second compact for the same crossing.
+        session.maybe_proactively_compact_leader("lead-1").await;
+        usage.set("c1", 190_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.compact_calls_for("c1"), 1);
+
+        // Falls back below the threshold, then crosses again later: allowed,
+        // but rate limited by the minimum interval right after an attempt.
+        usage.set("c1", 60_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        usage.set("c1", 180_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(
+            turns.compact_calls_for("c1"),
+            1,
+            "a new crossing inside the minimum interval is held back"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn leader_below_threshold_or_unknown_window_does_not_compact() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+
+        // No usage recorded yet.
+        session.maybe_proactively_compact_leader("lead-1").await;
+        // Below threshold (79%).
+        usage.set("c1", 158_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        // Window unknown (codex: no size).
+        usage.set("c1", 5_000_000, None);
+        session.maybe_proactively_compact_leader("lead-1").await;
+        // Window unknown (aionrs: size 0).
+        usage.set("c1", 5_000_000, Some(0));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.total_calls(), 0);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn failed_proactive_compact_does_not_loop_or_break_the_leader() {
+        let turns = Arc::new(CompactRecordingTurnPort {
+            fail_compact: true,
+            ..Default::default()
+        });
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+
+        usage.set("c1", 190_000, Some(200_000));
+        for _ in 0..5 {
+            session.maybe_proactively_compact_leader("lead-1").await;
+        }
+        assert_eq!(turns.compact_calls_for("c1"), 1, "a failing compact is attempted once");
+        let lead = session.scheduler.get_agent("lead-1").await.unwrap();
+        assert_ne!(
+            lead.status,
+            Some(TeammateStatus::Error),
+            "a failed compact must not error the leader"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn leader_backend_without_compact_command_is_not_compacted() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), false).await;
+
+        usage.set("c1", 190_000, Some(200_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.total_calls(), 0);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn teammate_slot_is_never_proactively_compacted() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+
+        usage.set("c2", 195_000, Some(200_000));
+        session.maybe_proactively_compact_leader("worker-1").await;
+        assert_eq!(turns.total_calls(), 0);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn session_without_usage_reader_never_compacts() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let repo: Arc<dyn ITeamRepository> = Arc::new(MockTeamRepo::new());
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let session = TeamSession::start(
+            make_team(),
+            repo,
+            broadcaster,
+            backend_path(),
+            empty_task_manager(),
+            turns.clone(),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap();
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.total_calls(), 0);
+        session.stop();
+    }
+
+    async fn wait_for_calls(turns: &CompactRecordingTurnPort, at_least: usize) -> Vec<(String, String)> {
+        for _ in 0..200 {
+            let calls = turns.calls.lock().unwrap().clone();
+            if calls.len() >= at_least {
+                // Give the loop a moment to run any unexpected extra turn.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                return turns.calls.lock().unwrap().clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        turns.calls.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn event_loop_compacts_leader_before_wake_but_not_teammate() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+        usage.set("c1", 180_000, Some(200_000)); // leader at 90%
+        usage.set("c2", 190_000, Some(200_000)); // teammate at 95%
+        register_test_event_loop(&session, "lead-1");
+        register_test_event_loop(&session, "worker-1");
+
+        session.send_message("please plan", None).await.unwrap();
+        let calls = wait_for_calls(&turns, 2).await;
+        assert_eq!(calls.len(), 2, "leader compact + leader wake, got {calls:?}");
+        assert_eq!(calls[0], ("c1".to_owned(), "/compact".to_owned()));
+        assert_eq!(calls[1].0, "c1");
+        assert!(calls[1].1.contains("please plan"));
+
+        session
+            .send_message_to_agent("worker-1", "do work", None)
+            .await
+            .unwrap();
+        let calls = wait_for_calls(&turns, 3).await;
+        assert!(
+            calls.iter().any(|(conv, _)| conv == "c2"),
+            "the teammate wake ran, got {calls:?}"
+        );
+        assert_eq!(turns.compact_calls_for("c2"), 0, "teammate slots are never compacted");
+        assert_eq!(
+            turns.compact_calls_for("c1"),
+            1,
+            "the leader stays disarmed for the same threshold crossing"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn event_loop_does_not_compact_before_a_leader_slash_command() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+        usage.set("c1", 180_000, Some(200_000));
+        register_test_event_loop(&session, "lead-1");
+
+        session.send_message("/compact", None).await.unwrap();
+        let calls = wait_for_calls(&turns, 1).await;
+        assert_eq!(
+            calls,
+            vec![("c1".to_owned(), "/compact".to_owned())],
+            "a user slash command runs alone, without a proactive compact in front"
+        );
         session.stop();
     }
 }

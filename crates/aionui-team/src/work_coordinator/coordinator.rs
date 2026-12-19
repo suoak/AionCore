@@ -932,6 +932,7 @@ impl SlotWorkCoordinator {
             return BatchFailureResult {
                 commit_result: CommitResult::StaleOwner,
                 exhausted_message_ids: Vec::new(),
+                max_failure_count: 0,
             };
         }
         for intent_id in &batch.intent_ids {
@@ -942,6 +943,7 @@ impl SlotWorkCoordinator {
         let slot = state.slots.get_mut(&batch.slot_id).expect("current batch slot exists");
         slot.active = None;
         let mut exhausted_message_ids = Vec::new();
+        let mut max_failure_count = 0u8;
         // Only messages this batch actually tried to deliver count toward the retry
         // limit. Rows merely observed through `team_read_messages` were never a
         // delivery attempt, so they keep their counter and stay unread — they accrue
@@ -949,6 +951,7 @@ impl SlotWorkCoordinator {
         for message_id in &batch.mailbox_message_ids {
             let failure_count = slot.delivery_failure_counts.entry(message_id.clone()).or_default();
             *failure_count = failure_count.saturating_add(1);
+            max_failure_count = max_failure_count.max(*failure_count);
             if *failure_count >= MAX_MESSAGE_DELIVERY_FAILURES {
                 exhausted_message_ids.push(message_id.clone());
             }
@@ -974,6 +977,7 @@ impl SlotWorkCoordinator {
         BatchFailureResult {
             commit_result: CommitResult::Committed,
             exhausted_message_ids,
+            max_failure_count,
         }
     }
 

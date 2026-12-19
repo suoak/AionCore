@@ -191,6 +191,12 @@ enum ExecuteResult {
 }
 
 async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: WakeInput) -> ExecuteResult {
+    // Proactive leader compaction: compact an over-full leader context before
+    // this wake is dispatched. No-op for teammates, slash-command batches, and
+    // sessions without a context-usage reader.
+    if input.agent_role == crate::types::TeammateRole::Lead && !batch.is_command {
+        ctx.session.maybe_proactively_compact_leader(&ctx.slot_id).await;
+    }
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
 
@@ -330,7 +336,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                 "agent turn start failed"
             );
             let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
-            finalize_failed_delivery(ctx, &batch, &failure).await;
+            finalize_failed_delivery(ctx, &batch, &failure, "turn_start_failed").await;
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
             return ExecuteResult::ContinueDraining;
         }
@@ -350,7 +356,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         )
     } else {
         let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
-        finalize_failed_delivery(ctx, &batch, &failure).await;
+        finalize_failed_delivery(ctx, &batch, &failure, "turn_failed").await;
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
         (
             (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
@@ -410,7 +416,25 @@ async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
     ctx.session.maybe_record_leader_eval(&ctx.slot_id).await;
 }
 
-async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchFailureResult) {
+async fn finalize_failed_delivery(
+    ctx: &AgentLoopContext,
+    batch: &WorkBatch,
+    failure: &BatchFailureResult,
+    classification: &str,
+) {
+    // Surface every committed teammate delivery failure on the linked work-item
+    // timeline (no-op for the Lead, unlinked teams, or stale batches).
+    if failure.commit_result == CommitResult::Committed {
+        ctx.session
+            .record_member_delivery_failure(
+                &ctx.slot_id,
+                classification,
+                batch.mailbox_message_ids.len(),
+                failure.max_failure_count,
+                !failure.exhausted_message_ids.is_empty(),
+            )
+            .await;
+    }
     if failure.exhausted_message_ids.is_empty() {
         return;
     }
