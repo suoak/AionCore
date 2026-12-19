@@ -6,7 +6,7 @@
 //! `~/aion/protocols/samples/codex-cli/0.160.1/schema-full/`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use aionui_api_types::{
     CodexResetCredit, CodexResetCreditSummary, CodexSnapshotFreshness, CodexSnapshotSource, CodexSpendControlSnapshot,
     CodexUsageAvailability, WebSocketMessage,
 };
-use aionui_common::{CommandSpec, now_ms};
+use aionui_common::{CommandSpec, EnvVar, now_ms};
 use aionui_process::{ManagedProcess, Spawner};
 use aionui_realtime::EventBroadcaster;
 use async_trait::async_trait;
@@ -69,13 +69,13 @@ struct AppServerRpc {
 }
 
 impl AppServerRpc {
-    async fn spawn(spawner: Arc<dyn Spawner>, program: PathBuf) -> Result<Arc<Self>, CodexRpcError> {
+    async fn spawn(spawner: Arc<dyn Spawner>, program: PathBuf, env: Vec<EnvVar>) -> Result<Arc<Self>, CodexRpcError> {
         let process = spawner
             .spawn(
                 CommandSpec {
                     command: program,
                     args: vec!["app-server".into(), "--stdio".into()],
-                    env: Vec::new(),
+                    env,
                     cwd: None,
                 },
                 &[],
@@ -206,6 +206,7 @@ async fn run_rpc_actor(
 pub struct CodexAccountService {
     spawner: Arc<dyn Spawner>,
     program: PathBuf,
+    codex_home: Option<PathBuf>,
     broadcaster: Arc<dyn EventBroadcaster>,
     rpc: Mutex<Option<Arc<dyn CodexAccountRpc>>>,
     state: Mutex<CodexAccountStateMachine>,
@@ -230,6 +231,7 @@ impl CodexAccountService {
         Arc::new(Self {
             spawner,
             program,
+            codex_home: None,
             broadcaster,
             rpc: Mutex::new(None),
             state: Mutex::new(CodexAccountStateMachine::default()),
@@ -245,13 +247,49 @@ impl CodexAccountService {
         })
     }
 
+    /// Creates an isolated sibling CodexAccountService bound to a managed `CODEX_HOME` directory.
+    /// Never touches the system-default `~/.codex` directory.
+    pub fn for_codex_home(&self, codex_home: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            spawner: self.spawner.clone(),
+            program: self.program.clone(),
+            codex_home: Some(codex_home),
+            broadcaster: self.broadcaster.clone(),
+            rpc: Mutex::new(None),
+            state: Mutex::new(CodexAccountStateMachine::default()),
+            raw_rate_limits: RwLock::new(None),
+            rate_limits: RwLock::new(None),
+            usage: RwLock::new(None),
+            diagnostics: RwLock::new(empty_diagnostics()),
+            installed_version: RwLock::new(None),
+            warnings: RwLock::new(Vec::new()),
+            refresh_gate: Mutex::new(()),
+            invalidation_generation: AtomicU64::new(0),
+            identity_changed: None,
+        })
+    }
+
+    pub fn codex_home(&self) -> Option<&Path> {
+        self.codex_home.as_deref()
+    }
+
     async fn rpc(self: &Arc<Self>) -> Result<Arc<dyn CodexAccountRpc>, AgentError> {
         let mut slot = self.rpc.lock().await;
         if let Some(rpc) = slot.as_ref() {
             return Ok(rpc.clone());
         }
         *self.installed_version.write().await = probe_codex_version(&self.program).await;
-        let rpc: Arc<dyn CodexAccountRpc> = AppServerRpc::spawn(self.spawner.clone(), self.program.clone())
+        let env = self
+            .codex_home
+            .as_ref()
+            .map(|dir| {
+                vec![EnvVar {
+                    name: "CODEX_HOME".to_owned(),
+                    value: dir.to_string_lossy().into_owned(),
+                }]
+            })
+            .unwrap_or_default();
+        let rpc: Arc<dyn CodexAccountRpc> = AppServerRpc::spawn(self.spawner.clone(), self.program.clone(), env)
             .await
             .map_err(map_rpc_error)?;
         let mut notifications = rpc.subscribe();
@@ -971,6 +1009,7 @@ mod tests {
         Arc::new(CodexAccountService {
             spawner: Arc::new(NeverSpawner),
             program: "codex".into(),
+            codex_home: None,
             broadcaster: Arc::new(NoopBroadcaster),
             rpc: Mutex::new(Some(fake)),
             state: Mutex::new(CodexAccountStateMachine::default()),

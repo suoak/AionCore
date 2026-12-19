@@ -1855,6 +1855,9 @@ pub struct SessionBuildInputs<'a> {
     /// Antigravity only: the prepared `.agents/hooks.json` body, so a session
     /// switched out of full auto can restore its approval gate.
     pub permission_hook_body: Option<String>,
+    /// Active managed AI provider account env vars (CODEX_HOME, CLAUDE_CONFIG_DIR, etc.)
+    /// resolved from ai_provider_account_selection. Empty when system default is active.
+    pub provider_account_env: crate::services::provider_account::ResolvedProviderAccountEnv,
 }
 
 /// The mode a session actually starts on.
@@ -2140,6 +2143,7 @@ pub async fn build_antigravity_instance(
         // claude/codex label); skip it rather than mislabel the dump.
         prompt_dump_dir: _,
         permission_hook_body,
+        provider_account_env: _,
     } = inputs;
 
     let (spec, mode, model) = spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
@@ -2238,6 +2242,56 @@ pub async fn build_antigravity_instance(
 
 /// claude/codex session started through the ACP factory is byte-equivalent to one
 /// started through the clean-slate registry.
+/// Applies active managed provider account env vars and cc-switch fallback to spawn_env.
+///
+/// Priority invariant:
+/// - Explicit managed account env vars (CODEX_HOME, CLAUDE_CONFIG_DIR) always win over
+///   prior entries of the same name.
+/// - For Claude, when provider_account_env.overrides_cc_switch is true, cc-switch env vars
+///   are NOT injected. When false (system default), cc-switch env vars are injected unchanged.
+pub(crate) fn apply_provider_account_and_cc_switch_env(
+    conversation_id: &str,
+    backend_label: &str,
+    spawn_env: &mut Vec<aionui_common::EnvVar>,
+    provider_account_env: &crate::services::provider_account::ResolvedProviderAccountEnv,
+    cc_switch_env: std::collections::HashMap<String, String>,
+) {
+    if !provider_account_env.env_vars.is_empty() {
+        let keys: Vec<&str> = provider_account_env.env_vars.iter().map(|(k, _)| k.as_str()).collect();
+        for (name, value) in &provider_account_env.env_vars {
+            spawn_env.retain(|entry| entry.name != *name);
+            spawn_env.push(aionui_common::EnvVar {
+                name: name.clone(),
+                value: value.clone(),
+            });
+        }
+        tracing::info!(
+            conv_id = %conversation_id,
+            account_id = provider_account_env.account_id.as_deref().unwrap_or(""),
+            ?keys,
+            "provider_accounts: active managed account env injected into session spawn"
+        );
+    }
+
+    if backend_label == "claude" {
+        if provider_account_env.overrides_cc_switch {
+            tracing::info!(
+                conv_id = %conversation_id,
+                account_id = provider_account_env.account_id.as_deref().unwrap_or(""),
+                "provider_accounts: explicit managed Claude account overrides cc-switch env"
+            );
+        } else if !cc_switch_env.is_empty() {
+            let keys: Vec<String> = cc_switch_env.keys().cloned().collect();
+            spawn_env.extend(
+                cc_switch_env
+                    .into_iter()
+                    .map(|(name, value)| aionui_common::EnvVar { name, value }),
+            );
+            tracing::info!(conv_id = %conversation_id, ?keys, "cc-switch: provider env injected into claude spawn");
+        }
+    }
+}
+
 pub async fn build_session_instance(
     backend_label: &str,
     inputs: SessionBuildInputs<'_>,
@@ -2271,6 +2325,7 @@ pub async fn build_session_instance(
         prompt_dump_dir,
         // claude/codex gate through CLI flags, not an installed hook file.
         permission_hook_body: _,
+        provider_account_env,
     } = inputs;
 
     // GAP #1/#2 — the pure spec + mode/model mapping (resume anchor → Resume/Fresh,
@@ -2409,21 +2464,21 @@ pub async fn build_session_instance(
         tracing::info!(conv_id = %conversation_id, ?keys, "session spawn env: agent overrides + runtime context");
     }
 
-    // GAP #5 — claude cc-switch provider env: inject ANTHROPIC_BASE_URL /
-    // ANTHROPIC_AUTH_TOKEN (third-party relay creds) into the spawn, mirroring the
-    // legacy ACP-claude path. Empty (no cc-switch config) = byte-identical spawn.
-    if backend_label == "claude" {
-        let provider_env = crate::cc_switch::read_claude_provider_env();
-        if !provider_env.is_empty() {
-            let keys: Vec<String> = provider_env.keys().cloned().collect();
-            session_config.spawn_env.extend(
-                provider_env
-                    .into_iter()
-                    .map(|(name, value)| aionui_common::EnvVar { name, value }),
-            );
-            tracing::info!(conv_id = %conversation_id, ?keys, "cc-switch: provider env injected into claude spawn");
-        }
-    }
+    // Active managed provider account env (CODEX_HOME / CLAUDE_CONFIG_DIR) + GAP #5 cc-switch:
+    // When an explicit managed Claude account is active, CLAUDE_CONFIG_DIR takes priority over
+    // cc-switch; when system default is active, cc-switch behavior is 100% preserved.
+    let cc_switch_env = if backend_label == "claude" && !provider_account_env.overrides_cc_switch {
+        crate::cc_switch::read_claude_provider_env()
+    } else {
+        std::collections::HashMap::new()
+    };
+    apply_provider_account_and_cc_switch_env(
+        &conversation_id,
+        backend_label,
+        &mut session_config.spawn_env,
+        &provider_account_env,
+        cc_switch_env,
+    );
 
     // GAP #6 — codex sandbox + approval policy resolved from the requested mode
     // (clean-slate codex_sandbox_for_mode / codex_approval_for_mode). A full-access
@@ -5763,6 +5818,7 @@ mod build_mapping_tests {
                 acp_session_repo: None,
                 prompt_dump_dir: None,
                 permission_hook_body: None,
+                provider_account_env: Default::default(),
             },
             spawner.clone(),
         )
@@ -5823,6 +5879,7 @@ mod build_mapping_tests {
                 acp_session_repo: None,
                 prompt_dump_dir: None,
                 permission_hook_body: None,
+                provider_account_env: Default::default(),
             },
             spawner.clone(),
         )
@@ -11871,5 +11928,72 @@ mod catalog_writeback_tests {
         assert!(!super::is_detached_exec_call(Some(&json!({ "source": "userShell" }))));
         assert!(!super::is_detached_exec_call(Some(&json!({ "command": "ls" }))));
         assert!(!super::is_detached_exec_call(None));
+    }
+
+    #[test]
+    fn claude_managed_account_overrides_cc_switch_while_system_default_preserves_it() {
+        let mut cc_switch = std::collections::HashMap::new();
+        cc_switch.insert("ANTHROPIC_BASE_URL".to_owned(), "https://relay.example.com".to_owned());
+        cc_switch.insert("ANTHROPIC_AUTH_TOKEN".to_owned(), "relay-token".to_owned());
+
+        let mut env_managed = Vec::new();
+        let managed_acct = crate::services::provider_account::ResolvedProviderAccountEnv {
+            env_vars: vec![(
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                "/data/provider-accounts/acct-1".to_owned(),
+            )],
+            overrides_cc_switch: true,
+            account_id: Some("acct-1".to_owned()),
+        };
+        apply_provider_account_and_cc_switch_env(
+            "conv-1",
+            "claude",
+            &mut env_managed,
+            &managed_acct,
+            cc_switch.clone(),
+        );
+        assert!(
+            env_managed
+                .iter()
+                .any(|e| e.name == "CLAUDE_CONFIG_DIR" && e.value == "/data/provider-accounts/acct-1")
+        );
+        assert!(
+            env_managed
+                .iter()
+                .all(|e| e.name != "ANTHROPIC_BASE_URL" && e.name != "ANTHROPIC_AUTH_TOKEN")
+        );
+
+        let mut env_system = Vec::new();
+        let sys_acct = crate::services::provider_account::ResolvedProviderAccountEnv::default();
+        apply_provider_account_and_cc_switch_env("conv-2", "claude", &mut env_system, &sys_acct, cc_switch);
+        assert!(env_system.iter().all(|e| e.name != "CLAUDE_CONFIG_DIR"));
+        assert!(
+            env_system
+                .iter()
+                .any(|e| e.name == "ANTHROPIC_BASE_URL" && e.value == "https://relay.example.com")
+        );
+
+        let mut env_codex = vec![aionui_common::EnvVar {
+            name: "CODEX_HOME".to_owned(),
+            value: "/stale/codex".to_owned(),
+        }];
+        let codex_acct = crate::services::provider_account::ResolvedProviderAccountEnv {
+            env_vars: vec![("CODEX_HOME".to_owned(), "/data/provider-accounts/codex-2".to_owned())],
+            overrides_cc_switch: false,
+            account_id: Some("codex-2".to_owned()),
+        };
+        apply_provider_account_and_cc_switch_env(
+            "conv-3",
+            "codex",
+            &mut env_codex,
+            &codex_acct,
+            std::collections::HashMap::new(),
+        );
+        let codex_homes: Vec<&str> = env_codex
+            .iter()
+            .filter(|e| e.name == "CODEX_HOME")
+            .map(|e| e.value.as_str())
+            .collect();
+        assert_eq!(codex_homes, vec!["/data/provider-accounts/codex-2"]);
     }
 }
