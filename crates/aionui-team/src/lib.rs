@@ -12,6 +12,7 @@ pub mod mcp;
 mod member_runtime;
 pub mod message_projection;
 pub mod ports;
+mod proactive_compact;
 pub mod prompt_dump;
 pub mod prompts;
 pub mod provisioning;
@@ -45,10 +46,10 @@ pub use message_projection::{
 pub use ports::{
     AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
     AgentTurnSource, AgentTurnStarted, AgentTurnStartedCallback, AgentTurnStatus, BoardWorkItemTimelinePort,
-    NativeSlashCommandPort, NoopBoardWorkItemTimelinePort, NoopNativeSlashCommandPort, SlashCatalogSource,
-    SlashCommandRecognition, SquadWorkItemProvisionPort, SquadWorkItemProvisionRequest, SquadWorkItemWorktreePort,
-    SquadWorktreeError, TeamAssistantCatalogEntry, TeamAssistantCatalogPort, TeamConversationBindingLookup,
-    TeamConversationLookupPort, TeamToolCapabilityPort, UnknownTeamToolCapabilityPort,
+    ConversationContextUsagePort, NativeSlashCommandPort, NoopBoardWorkItemTimelinePort, NoopNativeSlashCommandPort,
+    SlashCatalogSource, SlashCommandRecognition, SquadWorkItemProvisionPort, SquadWorkItemProvisionRequest,
+    SquadWorkItemWorktreePort, SquadWorktreeError, TeamAssistantCatalogEntry, TeamAssistantCatalogPort,
+    TeamConversationBindingLookup, TeamConversationLookupPort, TeamToolCapabilityPort, UnknownTeamToolCapabilityPort,
 };
 
 pub use prompt_dump::TeamPromptDumpConfig;

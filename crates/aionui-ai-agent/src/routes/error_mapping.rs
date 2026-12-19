@@ -17,6 +17,19 @@ pub(crate) fn agent_error_to_api_error(err: AgentError) -> ApiError {
         AgentError::RateLimited => ApiError::RateLimited,
         AgentError::ConversationArchived(message) => ApiError::ConversationArchived(message),
         AgentError::WorkspacePathRuntimeUnavailable(path) => ApiError::WorkspacePathRuntimeUnavailable(path),
+        AgentError::Unsupported {
+            backend,
+            operation,
+            message,
+        } => ApiError::coded(
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "UNSUPPORTED",
+            message,
+            Some(serde_json::json!({
+                "backend": backend,
+                "operation": operation,
+            })),
+        ),
         AgentError::Internal(message) => ApiError::Internal(message),
         AgentError::Acp(err) => acp_error_to_api_error(err),
     }

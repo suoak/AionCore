@@ -11,10 +11,13 @@
 
 pub mod agent;
 pub(crate) mod error_mapping;
+pub mod provider_accounts;
 pub mod remote;
 pub mod state;
 
 pub use agent::agent_routes;
+pub use provider_accounts::provider_account_routes;
 pub use remote::remote_agent_routes;
 pub use state::AgentRouterState;
+pub use state::ProviderAccountsRouterState;
 pub use state::RemoteAgentRouterState;

@@ -166,6 +166,10 @@ pub struct TeamSessionService {
     /// M8 E7-5: optional port to append Leader eval comments on the E6 board.
     /// `None` until the composition layer wires ConversationService.
     board_timeline: Arc<RwLock<Option<Arc<dyn BoardWorkItemTimelinePort>>>>,
+    /// Persisted context-usage reader injected into each new TeamSession for
+    /// the leader's proactive compaction. None until the composition layer
+    /// wires it; until then the check is disabled.
+    context_usage_port: Arc<RwLock<Option<Arc<dyn crate::ports::ConversationContextUsagePort>>>>,
 }
 
 impl TeamSessionService {
@@ -287,6 +291,7 @@ impl TeamSessionService {
             user_order: Arc::new(RwLock::new(None)),
             self_ref: weak.clone(),
             board_timeline: Arc::new(RwLock::new(None)),
+            context_usage_port: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -324,6 +329,19 @@ impl TeamSessionService {
         if let Ok(mut guard) = self.board_timeline.write() {
             *guard = Some(port);
         }
+    }
+
+    /// Wire the persisted context-usage reader for leader proactive compaction.
+    /// Sessions started afterwards read it; already-running sessions pick it up
+    /// only if they were started after this call.
+    pub fn with_context_usage_port(&self, port: Arc<dyn crate::ports::ConversationContextUsagePort>) {
+        if let Ok(mut guard) = self.context_usage_port.write() {
+            *guard = Some(port);
+        }
+    }
+
+    fn context_usage_port(&self) -> Option<Arc<dyn crate::ports::ConversationContextUsagePort>> {
+        self.context_usage_port.read().ok().and_then(|guard| guard.clone())
     }
 
     pub(crate) fn board_timeline_port(&self) -> Option<Arc<dyn BoardWorkItemTimelinePort>> {
@@ -1351,7 +1369,14 @@ impl TeamSessionService {
         )
         .await
         {
-            Ok(session) => Arc::new(session.with_slash_command_port(self.slash_command_port.clone())),
+            Ok(session) => {
+                let session = session.with_slash_command_port(self.slash_command_port.clone());
+                let session = match self.context_usage_port() {
+                    Some(port) => session.with_context_usage_port(port),
+                    None => session,
+                };
+                Arc::new(session)
+            }
             Err(e) => {
                 self.broadcast_session_status(
                     &user_id,
@@ -3303,7 +3328,7 @@ mod tests {
         }
     }
 
-    fn two_agent_team_request(name: &str) -> aionui_api_types::CreateTeamRequest {
+    pub(super) fn two_agent_team_request(name: &str) -> aionui_api_types::CreateTeamRequest {
         aionui_api_types::CreateTeamRequest {
             name: name.into(),
             agents: vec![
@@ -4806,5 +4831,187 @@ mod tests {
             .expect_err("team config options must reject cross-user access");
 
         assert!(matches!(err, crate::error::TeamError::TeamNotFound(_)));
+    }
+}
+#[cfg(test)]
+mod member_delivery_failure_timeline_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::ports::BoardWorkItemTimelinePort;
+    use crate::test_utils::workspace_harness::setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster;
+    use crate::types::MailboxMessageType;
+    use crate::work_coordinator::CommitResult;
+
+    #[derive(Default)]
+    struct RecordingTimeline {
+        writes: Mutex<Vec<(String, String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BoardWorkItemTimelinePort for RecordingTimeline {
+        async fn append_leader_eval_comment(
+            &self,
+            user_id: &str,
+            work_item_id: &str,
+            author_agent_id: &str,
+            body: &str,
+        ) -> Result<(), TeamError> {
+            self.writes.lock().unwrap().push((
+                user_id.to_owned(),
+                work_item_id.to_owned(),
+                author_agent_id.to_owned(),
+                body.to_owned(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn member_delivery_failures_are_written_to_linked_work_item_timeline() {
+        let (svc, repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+        let timeline = Arc::new(RecordingTimeline::default());
+        svc.with_board_timeline_port(timeline.clone());
+        let created = svc
+            .create_team(
+                "user-test",
+                crate::service::tests::two_agent_team_request("Delivery Timeline"),
+            )
+            .await
+            .unwrap();
+        repo.set_work_item(&created.id, "wi-1");
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = svc
+            .sessions
+            .get(&created.id)
+            .map(|entry| Arc::clone(&entry.session))
+            .expect("live session");
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .expect("lead")
+            .slot_id
+            .clone();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role != "lead")
+            .expect("worker")
+            .slot_id
+            .clone();
+
+        session.seed_member_runtime_ready_for_test(&worker);
+        session
+            .mailbox()
+            .write(
+                &created.id,
+                &worker,
+                &lead,
+                MailboxMessageType::Message,
+                "do work",
+                None,
+            )
+            .await
+            .unwrap();
+        use crate::session::PrepareBatchResult;
+        let batch = match session.prepare_next_batch(&worker).await.unwrap() {
+            PrepareBatchResult::Execute { batch, .. } => batch,
+            other => panic!(
+                "worker batch must be claimable: {}",
+                match other {
+                    PrepareBatchResult::SettleSignals { .. } => "settle",
+                    PrepareBatchResult::WaitingForCompletion => "waiting",
+                    PrepareBatchResult::Blocked => "blocked",
+                    PrepareBatchResult::Quiescent => "quiescent",
+                    PrepareBatchResult::Execute { .. } => unreachable!(),
+                }
+            ),
+        };
+        assert_eq!(batch.mailbox_message_ids.len(), 1);
+
+        // First failure: retried, still recorded.
+        let failure = session.work_coordinator().fail_batch(&batch, "turn_failed");
+        assert_eq!(failure.commit_result, CommitResult::Committed);
+        assert_eq!(failure.max_failure_count, 1);
+        session
+            .record_member_delivery_failure(
+                &worker,
+                "turn_failed",
+                batch.mailbox_message_ids.len(),
+                failure.max_failure_count,
+                !failure.exhausted_message_ids.is_empty(),
+            )
+            .await;
+
+        // Second and third attempts on the same message: the third exhausts it.
+        for expected_attempt in 2..=3u8 {
+            let retry = match session.prepare_next_batch(&worker).await.unwrap() {
+                PrepareBatchResult::Execute { batch, .. } => batch,
+                _ => panic!("failed message must stay claimable for retry {expected_attempt}"),
+            };
+            let failure = session.work_coordinator().fail_batch(&retry, "turn_start_failed");
+            assert_eq!(failure.max_failure_count, expected_attempt);
+            assert_eq!(failure.exhausted_message_ids.is_empty(), expected_attempt < 3);
+            session
+                .record_member_delivery_failure(
+                    &worker,
+                    "turn_start_failed",
+                    retry.mailbox_message_ids.len(),
+                    failure.max_failure_count,
+                    !failure.exhausted_message_ids.is_empty(),
+                )
+                .await;
+        }
+
+        // The Lead's own failures are not member delivery failures.
+        session
+            .record_member_delivery_failure(&lead, "turn_failed", 1, 1, false)
+            .await;
+
+        let writes = timeline.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 3, "{writes:?}");
+        assert_eq!(writes[0].0, "user-test");
+        assert_eq!(writes[0].1, "wi-1");
+        assert_eq!(writes[0].2, worker);
+        assert!(writes[0].3.starts_with("成员投递失败："), "{}", writes[0].3);
+        assert!(writes[0].3.contains("第 1/3 次投递"), "{}", writes[0].3);
+        assert!(writes[0].3.contains("将自动重试"), "{}", writes[0].3);
+        assert!(writes[1].3.contains("第 2/3 次投递"), "{}", writes[1].3);
+        assert!(writes[1].3.contains("原因：回合启动失败"), "{}", writes[1].3);
+        assert!(writes[2].3.contains("第 3/3 次投递"), "{}", writes[2].3);
+        assert!(writes[2].3.contains("已达重试上限"), "{}", writes[2].3);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn member_delivery_failure_without_linked_work_item_writes_nothing() {
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+        let timeline = Arc::new(RecordingTimeline::default());
+        svc.with_board_timeline_port(timeline.clone());
+        let created = svc
+            .create_team("user-test", crate::service::tests::two_agent_team_request("Unlinked"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = svc
+            .sessions
+            .get(&created.id)
+            .map(|entry| Arc::clone(&entry.session))
+            .expect("live session");
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role != "lead")
+            .expect("worker")
+            .slot_id
+            .clone();
+        session
+            .record_member_delivery_failure(&worker, "turn_start_failed", 1, 3, true)
+            .await;
+        assert!(timeline.writes.lock().unwrap().is_empty());
+        session.stop();
     }
 }
