@@ -124,6 +124,18 @@ pub enum AgentStreamEvent {
     /// never forwarded to the WebSocket. Mirrors `SegmentBreak`'s "relay consumes
     /// internally, never forwards" contract.
     AcpDialectSignal(AcpDialectSignalData),
+    /// Internal-only signal: the backend reported that a context compaction
+    /// actually completed during this turn — claude `system{subtype:
+    /// "compact_boundary"}` or codex `item/completed{item.type:
+    /// "contextCompaction"}`. Claude and Codex both end a failed, rejected or
+    /// interrupted `/compact` turn WITHOUT an error terminal (claude answers
+    /// e.g. "Error: No messages to compact" with `result{is_error:false}`;
+    /// codex reports an interrupted compaction as `turn/completed{status:
+    /// "interrupted"}`, which is a plain Finish). The relay records this
+    /// signal so compact-then-replay only replays after a compaction that
+    /// really happened. Consumed inside the relay; never forwarded to the
+    /// WebSocket; never counts as user-visible output.
+    ContextCompacted,
 }
 
 /// Data for the `Start` event.

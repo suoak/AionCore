@@ -5016,6 +5016,41 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             // Finish, no error (the origin frontend lacks the clean-slate cancel-noise
             // suppression, so we suppress at the source).
             let is_cancel = matches!(outcome, aionui_session::TurnOutcome::Cancelled { .. });
+            // Claude `prompt_too_long` arrives as is_error:false + Truncated(ContextWindow).
+            // That is still a hard context overflow: without surfacing
+            // UserLlmProviderContextTooLarge the conversation recovery cannot
+            // CompactThenReplay and a team leader stays stuck. Ordinary output
+            // `max_tokens` stays Truncated(MaxTokens) → Finish below.
+            let is_context_overflow = matches!(
+                outcome,
+                aionui_session::TurnOutcome::Completed {
+                    stop_reason: aionui_session::StopReason::Truncated(aionui_session::TruncationKind::ContextWindow),
+                }
+            );
+            if is_context_overflow && !is_cancel {
+                // The outcome already says the context window was exceeded, so
+                // the code is fixed here. Classifying `result_text` instead
+                // would depend on its wording: a non-empty result that does not
+                // mention the context window would become another code and
+                // compact-then-replay would never run. Keep the backend text as
+                // the detail for diagnostics.
+                let detail = if result_text.trim().is_empty() {
+                    "prompt is too long: context window exceeds limit".to_owned()
+                } else {
+                    result_text
+                };
+                let stream_error = AgentSendError::new(
+                    "The request is too large for the configured model context window",
+                    AgentErrorCode::UserLlmProviderContextTooLarge,
+                    AgentErrorOwnership::UserLlmProvider,
+                    Some(detail),
+                    false,
+                    false,
+                    Some(AgentErrorResolution::new(AgentErrorResolutionKind::ReduceContext, None)),
+                )
+                .into_stream_error();
+                return vec![AgentStreamEvent::Error(stream_error)];
+            }
             if is_error && !is_cancel && !result_text.trim().is_empty() {
                 // A genuine turn error terminates as AgentStreamEvent::Error carrying the
                 // FULL origin error model (code / ownership / retryable /
@@ -5297,6 +5332,17 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             vec![AgentStreamEvent::MessageLifecycle(
                 crate::protocol::events::MessageLifecycleData { client_msg_id, phase },
             )]
+        }
+        // Compaction-completed markers from the direct-CLI backends: claude's
+        // `compact_boundary` and codex's completed `contextCompaction` item.
+        // Both backends can end a failed / rejected / interrupted `/compact`
+        // turn with a non-error terminal, so the relay needs this positive
+        // proof before replaying. Internal-only; never forwarded.
+        SessionEvent::AdapterSpecific { tag, .. }
+            if tag == aionui_session::CLAUDE_COMPACT_BOUNDARY_TAG
+                || tag == aionui_session::CODEX_CONTEXT_COMPACTION_COMPLETED_TAG =>
+        {
+            vec![AgentStreamEvent::ContextCompacted]
         }
         // Events with no origin-side counterpart (or purely internal) are dropped.
         // Cancel folds into the Finish emitted by the resulting terminal; Heartbeat,
@@ -6406,6 +6452,40 @@ mod build_mapping_tests {
 #[cfg(test)]
 mod translate_tests {
     use super::*;
+
+    #[test]
+    fn compaction_completion_markers_become_context_compacted() {
+        for tag in [
+            aionui_session::CLAUDE_COMPACT_BOUNDARY_TAG,
+            aionui_session::CODEX_CONTEXT_COMPACTION_COMPLETED_TAG,
+        ] {
+            let events = translate_event(
+                SessionEvent::AdapterSpecific {
+                    tag: tag.to_string(),
+                    payload: serde_json::Value::Null,
+                },
+                "conv",
+                false,
+            );
+            assert!(
+                matches!(events.as_slice(), [AgentStreamEvent::ContextCompacted]),
+                "{tag} must become ContextCompacted, got {events:?}"
+            );
+        }
+        // A started (not completed) codex compaction item is not proof.
+        let started = translate_event(
+            SessionEvent::AdapterSpecific {
+                tag: "codex_item:contextCompaction".to_string(),
+                payload: serde_json::Value::Null,
+            },
+            "conv",
+            false,
+        );
+        assert!(
+            started.is_empty(),
+            "started compaction item must not count, got {started:?}"
+        );
+    }
     use crate::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
     use aionui_session::PermissionKind;
 
@@ -6991,6 +7071,76 @@ mod translate_tests {
         assert!(data.retryable.is_some(), "error must carry a retryable flag");
         // Must NOT also emit a Finish (Error is the terminal).
         assert!(!events.iter().any(|e| matches!(e, AgentStreamEvent::Finish(_))));
+    }
+
+    #[test]
+    fn context_window_truncation_emits_context_too_large_error_not_finish() {
+        use aionui_api_types::AgentErrorCode;
+        use aionui_session::{StopReason, TruncationKind, TurnOutcome};
+        // Claude prompt_too_long is is_error:false + ContextWindow. Must NOT look
+        // like a clean Finish (that would skip CompactThenReplay), and must NOT be
+        // confused with ordinary MaxTokens output truncation.
+        let events = translate_event(
+            SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 0,
+                outcome: TurnOutcome::Completed {
+                    stop_reason: StopReason::Truncated(TruncationKind::ContextWindow),
+                },
+            },
+            "conv",
+            false,
+        );
+        let AgentStreamEvent::Error(data) = &events[0] else {
+            panic!("expected Error terminal for ContextWindow, got {events:?}");
+        };
+        assert_eq!(data.code, Some(AgentErrorCode::UserLlmProviderContextTooLarge));
+        assert!(!events.iter().any(|e| matches!(e, AgentStreamEvent::Finish(_))));
+
+        let max_tokens = translate_event(
+            SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: "partial".into(),
+                epoch: 0,
+                outcome: TurnOutcome::Completed {
+                    stop_reason: StopReason::Truncated(TruncationKind::MaxTokens),
+                },
+            },
+            "conv",
+            false,
+        );
+        assert!(
+            max_tokens.iter().any(|e| matches!(e, AgentStreamEvent::Finish(_))),
+            "ordinary max_tokens truncation stays Finish, got {max_tokens:?}"
+        );
+        assert!(
+            !max_tokens.iter().any(|e| matches!(e, AgentStreamEvent::Error(_))),
+            "ordinary max_tokens must not become ContextTooLarge"
+        );
+
+        // A non-empty result whose wording says nothing about the context
+        // window must still classify as ContextTooLarge.
+        let worded = translate_event(
+            SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: "Here is the partial draft of the plan".into(),
+                epoch: 0,
+                outcome: TurnOutcome::Completed {
+                    stop_reason: StopReason::Truncated(TruncationKind::ContextWindow),
+                },
+            },
+            "conv",
+            false,
+        );
+        let AgentStreamEvent::Error(data) = &worded[0] else {
+            panic!("expected Error terminal for ContextWindow with unrelated text, got {worded:?}");
+        };
+        assert_eq!(data.code, Some(AgentErrorCode::UserLlmProviderContextTooLarge));
+        assert_eq!(data.detail.as_deref(), Some("Here is the partial draft of the plan"));
     }
 
     // A mid-turn process crash (Detached with a signal / non-zero / unknown exit and

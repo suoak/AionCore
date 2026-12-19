@@ -555,6 +555,16 @@ pub async fn build_module_states(
     services
         .conversation_service
         .with_issue_comment_port(Arc::new(crate::github_issue_source::GhCliIssueComments::new()));
+    // Team leader proactive compaction: read the context usage Core persists
+    // per conversation (acp_session runtime context_usage).
+    states
+        .team
+        .service
+        .with_context_usage_port(Arc::new(AcpSessionContextUsage {
+            repo: Arc::new(aionui_db::SqliteAcpSessionRepository::new(
+                services.database.pool().clone(),
+            )),
+        }));
     // M8 E7-5: Leader eval comments on the linked work-item timeline.
     states
         .team
@@ -1455,6 +1465,29 @@ impl aionui_conversation::board::BoardSquadRunPort for TeamBoardSquadRun {
         if let Err(error) = teams.pause_squad_for_work_item(user_id, work_item_id).await {
             tracing::warn!(work_item_id, %error, "board squad pause on backlog failed");
         }
+    }
+}
+
+/// Leader proactive compaction: persisted per-conversation context usage.
+struct AcpSessionContextUsage {
+    repo: Arc<dyn aionui_db::IAcpSessionRepository>,
+}
+
+#[async_trait::async_trait]
+impl aionui_team::ConversationContextUsagePort for AcpSessionContextUsage {
+    async fn load_context_usage(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<serde_json::Value>, aionui_team::TeamError> {
+        let state = self
+            .repo
+            .load_runtime_state_for_user(user_id, conversation_id)
+            .await
+            .map_err(|error| aionui_team::TeamError::InvalidRequest(format!("context usage read failed: {error}")))?;
+        Ok(state
+            .and_then(|state| state.context_usage_json)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()))
     }
 }
 
