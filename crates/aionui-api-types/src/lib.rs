@@ -309,11 +309,13 @@ pub use skill_runtime::{
 pub use squad::{
     AIONRS_ROUTE_ONLY_LEADER_BUILTINS, AssistantBrief, CLAUDE_SUBAGENT_TOOLS, CLAUDE_WRITE_EXEC_TOOLS,
     DeleteSquadResponse, ListSquadsQuery, NativeToolEnforcement, SQUAD_LEADER_BACKEND_UNENFORCEABLE,
-    SQUAD_MAX_PARTICIPANTS, SQUAD_ROUTE_ONLY_LEADER_TOOLS, SQUAD_SUBAGENT_SPAWN_FORBIDDEN, SquadInstantiateInput,
+    SQUAD_MAX_PARTICIPANTS, SQUAD_ROUTE_ONLY_LEADER_TOOLS, SQUAD_SUBAGENT_SPAWN_FORBIDDEN, SquadBlueprint,
+    SquadBlueprintCategory, SquadBlueprintCreateInput, SquadBlueprintLaunchInput, SquadBlueprintLaunchResponse,
+    SquadBlueprintRole, SquadBlueprintRoleAssignment, SquadBlueprintStarterTask, SquadInstantiateInput,
     SquadInstantiateResponse, SquadLeaderMode, SquadMember, SquadPreview, SquadPreviewBlocker, SquadPreviewParticipant,
-    SquadRunPayload, SquadRunState, SquadTemplate, SquadTemplateInput, SquadTemplatePatch, SquadToolProfile,
-    SquadVisibility, SquadWorkItemWorktree, aionrs_route_only_leader_allowed_tools, claude_disallowed_tools,
-    squad_native_tool_enforcement,
+    SquadRunPayload, SquadRunState, SquadSeedTaskInput, SquadTemplate, SquadTemplateInput, SquadTemplatePatch,
+    SquadToolProfile, SquadVisibility, SquadWorkItemWorktree, aionrs_route_only_leader_allowed_tools,
+    claude_disallowed_tools, squad_native_tool_enforcement,
 };
 pub use system::{
     ClientPreferencesResponse, CurrentUserResponse, FeedbackDiagnosticsContextResponse,

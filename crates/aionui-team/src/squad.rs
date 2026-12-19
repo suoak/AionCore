@@ -16,10 +16,11 @@ use std::sync::Arc;
 
 use aionui_api_types::{
     ApiResponse, AssistantBrief, DeleteSquadResponse, ListSquadsQuery, NativeToolEnforcement,
-    SQUAD_LEADER_BACKEND_UNENFORCEABLE, SQUAD_MAX_PARTICIPANTS, SQUAD_SUBAGENT_SPAWN_FORBIDDEN, SquadInstantiateInput,
+    SQUAD_LEADER_BACKEND_UNENFORCEABLE, SQUAD_MAX_PARTICIPANTS, SQUAD_SUBAGENT_SPAWN_FORBIDDEN, SquadBlueprint,
+    SquadBlueprintCreateInput, SquadBlueprintLaunchInput, SquadBlueprintLaunchResponse, SquadInstantiateInput,
     SquadInstantiateResponse, SquadLeaderMode, SquadMember, SquadPreview, SquadPreviewBlocker, SquadPreviewParticipant,
-    SquadTemplate, SquadTemplateInput, SquadTemplatePatch, SquadToolProfile, SquadVisibility, TeamAgentInput,
-    squad_native_tool_enforcement,
+    SquadSeedTaskInput, SquadTemplate, SquadTemplateInput, SquadTemplatePatch, SquadToolProfile, SquadVisibility,
+    TeamAgentInput, squad_native_tool_enforcement,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::{ApiError, generate_id, now_ms};
@@ -42,6 +43,10 @@ pub const SQUAD_DESCRIPTION_MAX_CHARS: usize = 2000;
 pub const SQUAD_ROLE_TITLE_MAX_CHARS: usize = 60;
 pub const SQUAD_ROLE_DESCRIPTION_MAX_CHARS: usize = 2000;
 pub const SQUAD_MAX_PARALLEL_LIMIT: u32 = 4;
+pub const SQUAD_SEED_TASKS_MAX: usize = 20;
+pub const SQUAD_SEED_TASK_SUBJECT_MAX_CHARS: usize = 200;
+pub const SQUAD_SEED_TASK_DESCRIPTION_MAX_CHARS: usize = 4000;
+pub const SQUAD_BLUEPRINT_OBJECTIVE_MAX_CHARS: usize = 4000;
 
 #[derive(Clone)]
 pub struct SquadRouterState {
@@ -53,6 +58,10 @@ pub struct SquadRouterState {
     /// M8 Q12: shared worktree per work item. `None` keeps the plain shared
     /// workspace (pre-Q12 behaviour).
     pub work_item_worktrees: Option<Arc<dyn crate::ports::SquadWorkItemWorktreePort>>,
+    /// Optional work-item provisioner used by
+    /// `POST /api/squads/blueprints/{id}/launch` to create an E6 task-board
+    /// card in `todo` assigned to the Squad.
+    pub work_item_provisioner: Option<Arc<dyn crate::ports::SquadWorkItemProvisionPort>>,
 }
 
 /// D7-1 `route_only`: the Team MCP tools a Squad Leader keeps (E7-3 enforces
@@ -62,6 +71,10 @@ pub const SQUAD_ROUTE_ONLY_LEADER_TOOLS: &[&str] = aionui_api_types::SQUAD_ROUTE
 pub fn squad_routes(state: SquadRouterState) -> Router {
     Router::new()
         .route("/api/squads", get(list_squads).post(create_squad))
+        .route("/api/squads/blueprints", get(list_blueprints))
+        .route("/api/squads/blueprints/{id}", get(get_blueprint))
+        .route("/api/squads/blueprints/{id}/create", post(create_squad_from_blueprint))
+        .route("/api/squads/blueprints/{id}/launch", post(launch_blueprint))
         .route(
             "/api/squads/{id}",
             get(get_squad).patch(update_squad).delete(delete_squad),
@@ -333,21 +346,21 @@ async fn get_squad(
     Ok(Json(ApiResponse::ok(to_api(row, &catalog))))
 }
 
-async fn create_squad(
-    State(state): State<SquadRouterState>,
-    Extension(user): Extension<CurrentUser>,
-    body: Result<Json<SquadTemplateInput>, JsonRejection>,
-) -> Result<Json<ApiResponse<SquadTemplate>>, ApiError> {
-    let v = validate_shape(json_body(body)?)?;
-    let catalog = catalog_map(state.catalog.as_ref(), &user.id).await?;
-    ensure_eligible(&v, &catalog)?;
+async fn create_squad_row(
+    state: &SquadRouterState,
+    user_id: &str,
+    input: SquadTemplateInput,
+    catalog: &HashMap<String, TeamAssistantCatalogEntry>,
+) -> Result<SquadTemplateRow, ApiError> {
+    let v = validate_shape(input)?;
+    ensure_eligible(&v, catalog)?;
     let members = serde_json::to_string(&v.members).map_err(|e| bad("squad_invalid_member", e.to_string(), None))?;
     let id = generate_id();
-    let row = state
+    state
         .repo
         .create(CreateSquadTemplateParams {
             id: &id,
-            user_id: &user.id,
+            user_id,
             name: &v.name,
             description: &v.description,
             leader_assistant_id: &v.leader_assistant_id,
@@ -357,7 +370,17 @@ async fn create_squad(
             now: now_ms(),
         })
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)
+}
+
+async fn create_squad(
+    State(state): State<SquadRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    body: Result<Json<SquadTemplateInput>, JsonRejection>,
+) -> Result<Json<ApiResponse<SquadTemplate>>, ApiError> {
+    let input = json_body(body)?;
+    let catalog = catalog_map(state.catalog.as_ref(), &user.id).await?;
+    let row = create_squad_row(&state, &user.id, input, &catalog).await?;
     Ok(Json(ApiResponse::ok(to_api(row, &catalog))))
 }
 
@@ -578,16 +601,46 @@ async fn preview_squad(
     Ok(Json(ApiResponse::ok(build_preview(&row, &catalog))))
 }
 
-async fn instantiate_squad(
-    State(state): State<SquadRouterState>,
-    Extension(user): Extension<CurrentUser>,
-    Path(id): Path<String>,
-    body: Option<Json<SquadInstantiateInput>>,
-) -> Result<(StatusCode, Json<ApiResponse<SquadInstantiateResponse>>), ApiError> {
-    let input = body.map(|Json(v)| v).unwrap_or_default();
-    let row = load_live(&state, &user.id, &id).await?;
-    let catalog = catalog_map(state.catalog.as_ref(), &user.id).await?;
-    let preview = build_preview(&row, &catalog);
+fn validate_seed_tasks(tasks: &[SquadSeedTaskInput]) -> Result<(), ApiError> {
+    if tasks.len() > SQUAD_SEED_TASKS_MAX {
+        return Err(bad(
+            "squad_invalid_seed_task",
+            format!("at most {SQUAD_SEED_TASKS_MAX} initial tasks are allowed"),
+            Some(json!({ "limit": SQUAD_SEED_TASKS_MAX })),
+        ));
+    }
+    for (idx, task) in tasks.iter().enumerate() {
+        let subject = task.subject.trim();
+        if subject.is_empty() || subject.chars().count() > SQUAD_SEED_TASK_SUBJECT_MAX_CHARS {
+            return Err(bad(
+                "squad_invalid_seed_task",
+                format!("initial_tasks[{idx}]: subject must be 1..={SQUAD_SEED_TASK_SUBJECT_MAX_CHARS} characters"),
+                Some(json!({ "index": idx, "field": "subject" })),
+            ));
+        }
+        if let Some(desc) = &task.description
+            && desc.chars().count() > SQUAD_SEED_TASK_DESCRIPTION_MAX_CHARS
+        {
+            return Err(bad(
+                "squad_invalid_seed_task",
+                format!("initial_tasks[{idx}]: description exceeds {SQUAD_SEED_TASK_DESCRIPTION_MAX_CHARS} characters"),
+                Some(json!({ "index": idx, "field": "description" })),
+            ));
+        }
+        for &dep in &task.depends_on {
+            if dep >= idx {
+                return Err(bad(
+                    "squad_invalid_seed_task",
+                    format!("initial_tasks[{idx}]: depends_on index {dep} must reference an earlier task"),
+                    Some(json!({ "index": idx, "field": "depends_on", "depends_on": dep })),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_preview_blockers(preview: &SquadPreview) -> Result<(), ApiError> {
     if let Some(first) = preview.blocking.first() {
         let status = if first.code == "squad_team_visibility_unavailable" {
             StatusCode::FORBIDDEN
@@ -605,6 +658,19 @@ async fn instantiate_squad(
             Some(json!({ "assistant_id": first.assistant_id, "blocking": preview.blocking })),
         ));
     }
+    Ok(())
+}
+
+async fn instantiate_squad_row(
+    state: &SquadRouterState,
+    user_id: &str,
+    row: SquadTemplateRow,
+    input: SquadInstantiateInput,
+    catalog: &HashMap<String, TeamAssistantCatalogEntry>,
+) -> Result<SquadInstantiateResponse, ApiError> {
+    let preview = build_preview(&row, catalog);
+    check_preview_blockers(&preview)?;
+    validate_seed_tasks(&input.initial_tasks)?;
     let work_item_id = input
         .work_item_id
         .as_deref()
@@ -612,7 +678,7 @@ async fn instantiate_squad(
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
     if let Some(work_item_id) = &work_item_id {
-        check_work_item(&state, &user.id, &row.id, work_item_id).await?;
+        check_work_item(state, user_id, &row.id, work_item_id).await?;
     }
     let Some(teams) = state.teams.clone() else {
         return Err(coded(
@@ -635,7 +701,7 @@ async fn instantiate_squad(
     for p in &preview.participants {
         let fallback_backend = p.backend.clone().unwrap_or_default();
         let (backend, model) = teams
-            .resolve_spawn_backend_and_model(&user.id, Some(&p.assistant_id), None, &fallback_backend, "")
+            .resolve_spawn_backend_and_model(user_id, Some(&p.assistant_id), None, &fallback_backend, "")
             .await
             .map_err(ApiError::from)?;
         if p.role == "lead"
@@ -663,7 +729,7 @@ async fn instantiate_squad(
     // It is resolved after all validation so a refused start creates nothing.
     let worktree = match (&work_item_id, &state.work_item_worktrees) {
         (Some(work_item_id), Some(port)) => {
-            ensure_work_item_worktree(port.as_ref(), &user.id, work_item_id, &input).await?
+            ensure_work_item_worktree(port.as_ref(), user_id, work_item_id, &input).await?
         }
         _ => None,
     };
@@ -676,13 +742,13 @@ async fn instantiate_squad(
         agents,
         workspace,
     };
-    let team = teams.create_team(&user.id, req).await.map_err(|e| {
+    let team = teams.create_team(user_id, req).await.map_err(|e| {
         let api: ApiError = e.into();
         api
     })?;
     // Stamp provenance immediately: from here on the runtime roster guard
     // (`TeamSessionService::ensure_not_squad`) refuses spawn/add for this team.
-    if let Err(err) = state.repo.bind_team_instance(&user.id, &team.id, &row.id).await {
+    if let Err(err) = state.repo.bind_team_instance(user_id, &team.id, &row.id).await {
         tracing::error!(team_id = %team.id, squad = %row.id, error = %err, "failed to bind squad instance");
         return Err(coded(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -692,7 +758,7 @@ async fn instantiate_squad(
         ));
     }
     if let Some(work_item_id) = &work_item_id
-        && let Err(err) = state.repo.bind_team_work_item(&user.id, &team.id, work_item_id).await
+        && let Err(err) = state.repo.bind_team_work_item(user_id, &team.id, work_item_id).await
     {
         tracing::error!(team_id = %team.id, work_item_id = %work_item_id, error = %err, "failed to link squad instance to work item");
         return Err(coded(
@@ -707,13 +773,293 @@ async fn instantiate_squad(
     teams
         .stamp_squad_tool_profiles(&team, leader_tool_profile(preview.leader_mode))
         .await;
+    let seeded_tasks = if input.initial_tasks.is_empty() {
+        Vec::new()
+    } else {
+        teams
+            .seed_workflow_tasks(user_id, &team, &input.initial_tasks)
+            .await
+            .map_err(ApiError::from)?
+    };
+    Ok(SquadInstantiateResponse {
+        squad_template_id: row.id,
+        work_item_id,
+        team,
+        worktree,
+        seeded_tasks,
+    })
+}
+
+async fn instantiate_squad(
+    State(state): State<SquadRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Option<Json<SquadInstantiateInput>>,
+) -> Result<(StatusCode, Json<ApiResponse<SquadInstantiateResponse>>), ApiError> {
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let row = load_live(&state, &user.id, &id).await?;
+    let catalog = catalog_map(state.catalog.as_ref(), &user.id).await?;
+    let response = instantiate_squad_row(&state, &user.id, row, input, &catalog).await?;
+    Ok((StatusCode::CREATED, Json(ApiResponse::ok(response))))
+}
+
+// ---------------------------------------------------------------------------
+// Enterprise Squad workflow blueprints
+// ---------------------------------------------------------------------------
+
+fn blueprint_not_found(id: &str) -> ApiError {
+    coded(
+        StatusCode::NOT_FOUND,
+        "squad_blueprint_not_found",
+        format!("squad workflow blueprint {id} not found"),
+        Some(json!({ "id": id })),
+    )
+}
+
+async fn catalog_entries(
+    catalog: &dyn TeamAssistantCatalogPort,
+    user_id: &str,
+) -> Result<Vec<TeamAssistantCatalogEntry>, ApiError> {
+    catalog
+        .list_team_selectable_assistants(user_id)
+        .await
+        .map_err(catalog_err)
+}
+
+fn entries_to_map(entries: &[TeamAssistantCatalogEntry]) -> HashMap<String, TeamAssistantCatalogEntry> {
+    entries
+        .iter()
+        .cloned()
+        .map(|entry| (entry.assistant_id.clone(), entry))
+        .collect()
+}
+
+fn default_launch_title(blueprint_name: &str, objective: &str) -> String {
+    let first_line = objective.lines().next().unwrap_or(objective).trim();
+    if first_line.is_empty() {
+        return blueprint_name.to_owned();
+    }
+    let combined = format!("{blueprint_name}: {first_line}");
+    if combined.chars().count() <= 120 {
+        combined
+    } else {
+        let truncated: String = combined.chars().take(117).collect();
+        format!("{truncated}...")
+    }
+}
+
+async fn list_blueprints(
+    State(state): State<SquadRouterState>,
+    Extension(user): Extension<CurrentUser>,
+) -> Result<Json<ApiResponse<Vec<SquadBlueprint>>>, ApiError> {
+    let entries = catalog_entries(state.catalog.as_ref(), &user.id).await?;
+    let blueprints = crate::squad_blueprints::builtin_blueprints()
+        .iter()
+        .map(|def| crate::squad_blueprints::resolve_blueprint(def, &entries))
+        .collect();
+    Ok(Json(ApiResponse::ok(blueprints)))
+}
+
+async fn get_blueprint(
+    State(state): State<SquadRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<SquadBlueprint>>, ApiError> {
+    let def = crate::squad_blueprints::find_blueprint(&id).ok_or_else(|| blueprint_not_found(&id))?;
+    let entries = catalog_entries(state.catalog.as_ref(), &user.id).await?;
+    Ok(Json(ApiResponse::ok(crate::squad_blueprints::resolve_blueprint(
+        def, &entries,
+    ))))
+}
+
+async fn create_squad_from_blueprint(
+    State(state): State<SquadRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Option<Json<SquadBlueprintCreateInput>>,
+) -> Result<(StatusCode, Json<ApiResponse<SquadTemplate>>), ApiError> {
+    let def = crate::squad_blueprints::find_blueprint(&id).ok_or_else(|| blueprint_not_found(&id))?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let entries = catalog_entries(state.catalog.as_ref(), &user.id).await?;
+    let template_input = crate::squad_blueprints::build_template_input(
+        def,
+        &entries,
+        crate::squad_blueprints::BlueprintCreateOverrides {
+            name: input.name,
+            description: input.description,
+            leader_assistant_id: input.leader_assistant_id,
+            leader_mode: input.leader_mode,
+            member_assignments: input.member_assignments,
+            visibility: input.visibility,
+        },
+    )?;
+    let catalog = entries_to_map(&entries);
+    let row = create_squad_row(&state, &user.id, template_input, &catalog).await?;
+    Ok((StatusCode::CREATED, Json(ApiResponse::ok(to_api(row, &catalog)))))
+}
+
+async fn launch_blueprint(
+    State(state): State<SquadRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<SquadBlueprintLaunchInput>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<SquadBlueprintLaunchResponse>>), ApiError> {
+    let def = crate::squad_blueprints::find_blueprint(&id).ok_or_else(|| blueprint_not_found(&id))?;
+    let input = json_body(body)?;
+    let objective = input.objective.trim().to_owned();
+    if objective.is_empty() || objective.chars().count() > SQUAD_BLUEPRINT_OBJECTIVE_MAX_CHARS {
+        return Err(bad(
+            "squad_blueprint_invalid_objective",
+            format!("objective must be 1..={SQUAD_BLUEPRINT_OBJECTIVE_MAX_CHARS} characters"),
+            Some(json!({ "max": SQUAD_BLUEPRINT_OBJECTIVE_MAX_CHARS })),
+        ));
+    }
+
+    let entries = catalog_entries(state.catalog.as_ref(), &user.id).await?;
+    let catalog = entries_to_map(&entries);
+
+    let initial_tasks = if input.seed_starter_tasks.unwrap_or(true) {
+        crate::squad_blueprints::build_launch_tasks(def, &objective)
+    } else {
+        Vec::new()
+    };
+    validate_seed_tasks(&initial_tasks)?;
+
+    if state.teams.is_none() {
+        return Err(coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "squad_instantiate_unavailable",
+            "team service is not available",
+            None,
+        ));
+    }
+
+    let existing_id = input
+        .squad_template_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let row = if let Some(template_id) = existing_id {
+        load_live(&state, &user.id, &template_id).await?
+    } else {
+        let has_explicit_name = input.squad_name.as_deref().is_some_and(|n| !n.trim().is_empty());
+        let has_roster_overrides =
+            input.leader_assistant_id.is_some() || input.leader_mode.is_some() || !input.member_assignments.is_empty();
+        // When launching with default settings, reuse an existing live template
+        // of the blueprint's default name so repeated launches don't fail with
+        // squad_name_conflict.
+        let reusable = if !has_explicit_name && !has_roster_overrides {
+            state
+                .repo
+                .list(&user.id, false)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .find(|r| r.name.eq_ignore_ascii_case(def.name))
+        } else {
+            None
+        };
+        if let Some(existing) = reusable {
+            existing
+        } else {
+            let template_input = crate::squad_blueprints::build_template_input(
+                def,
+                &entries,
+                crate::squad_blueprints::BlueprintCreateOverrides {
+                    name: input.squad_name.clone(),
+                    description: None,
+                    leader_assistant_id: input.leader_assistant_id.clone(),
+                    leader_mode: input.leader_mode,
+                    member_assignments: input.member_assignments.clone(),
+                    visibility: SquadVisibility::Private,
+                },
+            )?;
+            create_squad_row(&state, &user.id, template_input, &catalog).await?
+        }
+    };
+
+    // Pre-validate preview blockers before provisioning any board work item.
+    let preview = build_preview(&row, &catalog);
+    check_preview_blockers(&preview)?;
+
+    let launch_title = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_launch_title(def.name, &objective));
+
+    let work_item_id = match (input.create_work_item, &state.work_item_provisioner) {
+        (Some(false), _) => None,
+        (_, Some(provisioner)) => {
+            let leader_backend = preview
+                .participants
+                .first()
+                .and_then(|p| p.backend.clone())
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| "claude".to_owned());
+            let created_id = provisioner
+                .create_and_assign_to_squad(
+                    &user.id,
+                    crate::ports::SquadWorkItemProvisionRequest {
+                        title: launch_title.clone(),
+                        objective: objective.clone(),
+                        squad_template_id: row.id.clone(),
+                        leader_backend,
+                        project_id: input.project_id.clone(),
+                        repo_path: input.repo_path.clone(),
+                    },
+                )
+                .await
+                .map_err(|err| {
+                    coded(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "squad_work_item_provision_failed",
+                        format!("failed to create task-board work item: {err}"),
+                        None,
+                    )
+                })?;
+            Some(created_id)
+        }
+        (Some(true), None) => {
+            return Err(coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "squad_work_item_provision_unavailable",
+                "task-board work item provisioner is not available",
+                None,
+            ));
+        }
+        (None, None) => None,
+    };
+
+    let squad_template = to_api(row.clone(), &catalog);
+    let instantiated = instantiate_squad_row(
+        &state,
+        &user.id,
+        row,
+        SquadInstantiateInput {
+            name: Some(launch_title),
+            workspace: input.workspace,
+            work_item_id,
+            repo_path: input.repo_path,
+            initial_tasks,
+        },
+        &catalog,
+    )
+    .await?;
+
     Ok((
         StatusCode::CREATED,
-        Json(ApiResponse::ok(SquadInstantiateResponse {
-            squad_template_id: row.id,
-            work_item_id,
-            team,
-            worktree,
+        Json(ApiResponse::ok(SquadBlueprintLaunchResponse {
+            blueprint_id: def.id.to_owned(),
+            squad_template,
+            work_item_id: instantiated.work_item_id,
+            team: instantiated.team,
+            worktree: instantiated.worktree,
+            seeded_tasks: instantiated.seeded_tasks,
         })),
     ))
 }
@@ -836,6 +1182,7 @@ mod tests {
             catalog: Arc::new(Catalog(ids)),
             teams: None,
             work_item_worktrees: None,
+            work_item_provisioner: None,
         };
         (squad_routes(state).layer(Extension(CurrentUser::local_default())), db)
     }
@@ -1234,6 +1581,7 @@ mod tests {
             catalog: Arc::new(Catalog(vec!["lead", "a"])),
             teams: None,
             work_item_worktrees: Some(port.clone()),
+            work_item_provisioner: None,
         };
         let app = squad_routes(state).layer(Extension(CurrentUser::local_default()));
         let (_, v) = call(
@@ -1302,6 +1650,7 @@ mod tests {
             catalog: Arc::new(Catalog(vec!["lead"])),
             teams: None,
             work_item_worktrees: None,
+            work_item_provisioner: None,
         };
         let app2 = squad_routes(state).layer(Extension(CurrentUser::local_default()));
         let (_, v) = call(&app2, "GET", &format!("/api/squads/{id}/preview"), None).await;
@@ -1335,5 +1684,102 @@ mod tests {
         let (s, v) = call(&app, "DELETE", &format!("/api/squads/{id}"), None).await;
         assert_eq!((s, code(&v).as_str()), (StatusCode::CONFLICT, "squad_in_use"), "{v}");
         assert_eq!(v["details"]["team_ids"][0], "t1");
+    }
+
+    #[tokio::test]
+    async fn blueprints_list_get_and_create_respect_live_catalog() {
+        let (app, _db) = app(vec!["gem-1", "lead", "m1", "m2"]).await;
+
+        let (s, v) = call(&app, "GET", "/api/squads/blueprints", None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let list = v["data"].as_array().unwrap();
+        assert_eq!(list.len(), 4);
+        let fd = list.iter().find(|b| b["id"] == "feature-delivery").unwrap();
+        assert_eq!(fd["ready"], true);
+        assert_eq!(fd["missing_assistants"], 0);
+        // Should prefer enforceable claude assistant "lead" over "gem-1".
+        assert_eq!(fd["suggested_leader_assistant_id"], "lead");
+        assert_eq!(fd["suggested_leader_mode"], "route_only");
+
+        let (s, v) = call(&app, "GET", "/api/squads/blueprints/nope", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+        assert_eq!(v["code"], "squad_blueprint_not_found");
+
+        let (s, v) = call(
+            &app,
+            "POST",
+            "/api/squads/blueprints/feature-delivery/create",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let created_id = v["data"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(v["data"]["name"], "Feature Delivery Squad");
+        assert_eq!(v["data"]["leader_assistant_id"], "lead");
+        assert_eq!(v["data"]["members"].as_array().unwrap().len(), 3);
+
+        // Persisted template appears in standard GET /api/squads.
+        let (s, v) = call(&app, "GET", "/api/squads", None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(v["data"].as_array().unwrap().iter().any(|t| t["id"] == created_id));
+    }
+
+    #[tokio::test]
+    async fn blueprint_create_and_launch_validate_before_side_effects() {
+        let (app, _db) = app(vec!["lead", "m1"]).await;
+
+        let (s, v) = call(
+            &app,
+            "POST",
+            "/api/squads/blueprints/code-review/create",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["code"], "squad_blueprint_insufficient_assistants");
+
+        // Empty objective rejected before checking teams.
+        let (s, v) = call(
+            &app,
+            "POST",
+            "/api/squads/blueprints/code-review/launch",
+            Some(json!({ "objective": "   " })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["code"], "squad_blueprint_invalid_objective");
+    }
+
+    #[tokio::test]
+    async fn instantiate_rejects_invalid_initial_tasks_dag_before_team_spawn() {
+        let (app, _db) = app(vec!["lead", "m1"]).await;
+        let (_, v) = call(
+            &app,
+            "POST",
+            "/api/squads",
+            Some(json!({
+                "name": "Seeded Squad",
+                "leader_assistant_id": "lead",
+                "members": [{ "assistant_id": "m1", "role_title": "Dev" }]
+            })),
+        )
+        .await;
+        let id = v["data"]["id"].as_str().unwrap();
+
+        // Forward dependency (0 -> 1) is rejected with 400 before hitting 503 teams unavailable.
+        let (s, v) = call(
+            &app,
+            "POST",
+            &format!("/api/squads/{id}/instantiate"),
+            Some(json!({
+                "initial_tasks": [
+                    { "subject": "Step 1", "depends_on": [1] },
+                    { "subject": "Step 2" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["code"], "squad_invalid_seed_task");
     }
 }
