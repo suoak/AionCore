@@ -10,6 +10,10 @@ use tracing::{debug, info, warn};
 use aionui_api_types::{TeamChildTurnPayload, TeamRunStatus};
 
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_COMPLETED_EVENT, TEAM_CHILD_TURN_STARTED_EVENT};
+use crate::leader_resilience::{
+    ContinuationDecision, build_continuation_failure_notice, build_continuation_success_notice,
+    build_max_tokens_empty_turn_notice, is_leader_max_tokens_empty_turn, should_attempt_host_continuation,
+};
 use crate::mailbox::Mailbox;
 use crate::ports::{
     AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnRequest, AgentTurnSource, AgentTurnStarted,
@@ -291,7 +295,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         role: target_role_for(input.agent_role),
         conversation_id: input.conversation_id.clone(),
         user_id: ctx.user_id.clone(),
-        content: input.first_message,
+        content: input.first_message.clone(),
         files,
         source: AgentTurnSource::Mailbox {
             unread_count: unread_message_ids.len(),
@@ -342,10 +346,31 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         }
     };
 
+    let outcome = maybe_run_host_side_leader_continuation(ctx, &batch, &input, outcome).await;
+
     let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
         (None, batch.team_run_ids.clone())
     } else if outcome.status.is_success() {
+        if is_leader_max_tokens_empty_turn(input.agent_role, &outcome) {
+            let leader_name = ctx
+                .scheduler
+                .get_agent(&ctx.slot_id)
+                .await
+                .map(|a| a.name)
+                .unwrap_or_else(|_| ctx.slot_id.clone());
+            warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                batch_id = %batch.batch_id,
+                turn_id = %outcome.turn_id,
+                "leader wake ended with Truncated(MaxTokens) and no actionable output; surfacing warning and keeping slot healthy"
+            );
+            let notice = build_max_tokens_empty_turn_notice(&leader_name);
+            ctx.session
+                .project_leader_resilience_notice(&ctx.slot_id, &notice)
+                .await;
+        }
         let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
         if completion.commit_result == CommitResult::Committed {
             mark_message_ids_read(ctx, &batch, &completion.ack_message_ids).await;
@@ -385,6 +410,172 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
 
     finalize_scheduler_turn(ctx).await;
     ExecuteResult::ContinueDraining
+}
+
+/// Item #3: bounded host-side continuation for non-compactable leader backends
+/// (`aionrs` / unknown ACP) when a wake hits `UserLlmProviderContextTooLarge`.
+///
+/// Compactable backends (`claude`, `codex`) are returned untouched so their
+/// native compact path remains unchanged.
+async fn maybe_run_host_side_leader_continuation(
+    ctx: &AgentLoopContext,
+    batch: &WorkBatch,
+    input: &WakeInput,
+    outcome: crate::ports::AgentTurnOutcome,
+) -> crate::ports::AgentTurnOutcome {
+    if ctx.session.work_coordinator().is_batch_cancelled(batch) {
+        return outcome;
+    }
+    let Ok(agent) = ctx.scheduler.get_agent(&ctx.slot_id).await else {
+        return outcome;
+    };
+    if !should_attempt_host_continuation(input.agent_role, &agent.backend, &outcome) {
+        return outcome;
+    }
+
+    match ctx.session.try_begin_leader_continuation(&ctx.slot_id, 0) {
+        ContinuationDecision::Deny(reason) => {
+            warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                backend = %agent.backend,
+                reason = reason.as_str(),
+                "host-side leader continuation denied by safety gate; failing closed"
+            );
+            let notice = build_continuation_failure_notice(&agent.name, &agent.backend, reason.as_str());
+            ctx.session
+                .project_leader_resilience_notice(&ctx.slot_id, &notice)
+                .await;
+            return outcome;
+        }
+        ContinuationDecision::Rollover => {}
+    }
+
+    match ctx
+        .turn_port
+        .reset_session_context(&ctx.user_id, &input.conversation_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                backend = %agent.backend,
+                "host-side leader continuation reset returned unsupported; failing closed"
+            );
+            let notice = build_continuation_failure_notice(&agent.name, &agent.backend, "session reset unsupported");
+            ctx.session
+                .project_leader_resilience_notice(&ctx.slot_id, &notice)
+                .await;
+            return outcome;
+        }
+        Err(error) => {
+            warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                backend = %agent.backend,
+                error = %error,
+                "host-side leader continuation reset failed; failing closed"
+            );
+            let notice = build_continuation_failure_notice(&agent.name, &agent.backend, &error.to_string());
+            ctx.session
+                .project_leader_resilience_notice(&ctx.slot_id, &notice)
+                .await;
+            return outcome;
+        }
+    }
+
+    let (handoff_prompt, active_task_count, member_count) =
+        match ctx.session.build_leader_continuation_handoff(&ctx.slot_id, input).await {
+            Ok(built) => built,
+            Err(error) => {
+                warn!(
+                    team_id = %ctx.team_id,
+                    slot_id = %ctx.slot_id,
+                    error = %error,
+                    "failed to build host-side leader continuation handoff prompt; failing closed"
+                );
+                let notice = build_continuation_failure_notice(&agent.name, &agent.backend, &error.to_string());
+                ctx.session
+                    .project_leader_resilience_notice(&ctx.slot_id, &notice)
+                    .await;
+                return outcome;
+            }
+        };
+
+    // Schedule role prompt reinjection for subsequent wakes on the fresh session.
+    let _ = ctx.scheduler.require_role_prompt(&ctx.slot_id).await;
+
+    let unread_message_ids = input.unread.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    let continuation_request = AgentTurnRequest {
+        team_run_id: batch.team_run_ids.first().cloned(),
+        team_id: ctx.team_id.clone(),
+        slot_id: ctx.slot_id.clone(),
+        role: target_role_for(input.agent_role),
+        conversation_id: input.conversation_id.clone(),
+        user_id: ctx.user_id.clone(),
+        content: handoff_prompt,
+        files: Vec::new(),
+        source: AgentTurnSource::Mailbox {
+            unread_count: unread_message_ids.len(),
+            unread_message_ids,
+        },
+        on_started: None,
+    };
+
+    info!(
+        team_id = %ctx.team_id,
+        slot_id = %ctx.slot_id,
+        backend = %agent.backend,
+        active_task_count,
+        member_count,
+        "replaying leader wake once via bounded host-side continuation"
+    );
+
+    match ctx.turn_port.run_agent_turn(continuation_request).await {
+        Ok(fresh_outcome) if fresh_outcome.status.is_success() => {
+            let notice =
+                build_continuation_success_notice(&agent.name, &agent.backend, active_task_count, member_count);
+            ctx.session
+                .project_leader_resilience_notice(&ctx.slot_id, &notice)
+                .await;
+            fresh_outcome
+        }
+        Ok(failed_outcome) => {
+            let reason = failed_outcome
+                .diagnostics
+                .error_message
+                .as_deref()
+                .unwrap_or("continuation turn failed");
+            warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                backend = %agent.backend,
+                reason,
+                "host-side leader continuation turn failed; failing closed"
+            );
+            let notice = build_continuation_failure_notice(&agent.name, &agent.backend, reason);
+            ctx.session
+                .project_leader_resilience_notice(&ctx.slot_id, &notice)
+                .await;
+            failed_outcome
+        }
+        Err(error) => {
+            warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                backend = %agent.backend,
+                error = %error,
+                "host-side leader continuation turn errored; failing closed"
+            );
+            let notice = build_continuation_failure_notice(&agent.name, &agent.backend, &error.to_string());
+            ctx.session
+                .project_leader_resilience_notice(&ctx.slot_id, &notice)
+                .await;
+            outcome
+        }
+    }
 }
 
 async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {

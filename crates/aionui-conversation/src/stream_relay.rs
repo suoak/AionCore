@@ -110,6 +110,12 @@ pub struct TurnAttemptSummary {
     /// orchestrator reflect "needs auth" into the agent's availability even
     /// though the turn itself is not an error.
     pub needs_auth: bool,
+    /// Whether the turn produced actionable output (non-whitespace assistant
+    /// text or a tool call / side effect). Pure `Thinking` or diagnostic tips
+    /// do not set this flag.
+    pub saw_actionable_output: bool,
+    /// Whether the turn ended with an `ACP_EMPTY_TURN_MAX_TOKENS` truncation tip.
+    pub truncated_max_tokens: bool,
     /// aionrs reports the result of its local `/compact` command as a tip:
     /// "Context compacted: …" after real summarization. Recorded so the
     /// orchestrator can tell a compact that shrank context from one that did not.
@@ -140,6 +146,8 @@ impl TurnAttemptSummary {
         self.saw_tool_or_side_effect |= other.saw_tool_or_side_effect;
         self.persisted_assistant_output |= other.persisted_assistant_output;
         self.needs_auth |= other.needs_auth;
+        self.saw_actionable_output |= other.saw_actionable_output;
+        self.truncated_max_tokens |= other.truncated_max_tokens;
         if other.terminal_error.is_some() {
             self.terminal_error = other.terminal_error.clone();
         }
@@ -628,6 +636,9 @@ impl StreamRelay {
                             if !data.content.is_empty() {
                                 attempt.saw_visible_output = true;
                             }
+                            if !data.content.trim().is_empty() {
+                                attempt.saw_actionable_output = true;
+                            }
 
                             let segment = active_text.get_or_insert_with(|| TextSegmentState {
                                 id: Self::mint_segment_msg_id(&mut used_primary_segment_msg_id, &self.msg_id),
@@ -829,6 +840,9 @@ impl StreamRelay {
                             }
                             if data.code.as_deref() == Some("ACP_EMPTY_TURN_NEEDS_AUTH") {
                                 attempt.needs_auth = true;
+                            }
+                            if data.code.as_deref() == Some("ACP_EMPTY_TURN_MAX_TOKENS") {
+                                attempt.truncated_max_tokens = true;
                             }
                             if data.content.trim() == AIONRS_COMPACT_NOOP_TIP {
                                 attempt.aionrs_compact_noop = true;

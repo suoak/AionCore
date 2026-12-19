@@ -974,8 +974,11 @@ pub struct ConversationAgentTurnOutcome {
     pub conversation_id: String,
     pub turn_id: String,
     pub status: ConversationAgentTurnStatus,
+    pub error_code: Option<aionui_api_types::AgentErrorCode>,
     pub error_message: Option<String>,
     pub assistant_output: Option<String>,
+    pub truncated_max_tokens: bool,
+    pub produced_actionable_output: bool,
     pub runtime: ConversationRuntimeSummary,
 }
 
@@ -5654,6 +5657,67 @@ impl ConversationService {
             .map_err(|error| ConversationError::internal(format!("Failed to clear ACP session anchor: {error}")))
     }
 
+    /// Reset the backend session context for a host-side continuation rollover
+    /// (e.g. a non-compactable team leader hitting `ContextTooLarge`).
+    ///
+    /// Preserves the conversation row and all visible messages in SQLite.
+    /// Evicts any live worker task, then drops either the persisted `aionrs`
+    /// session files or the persisted ACP resume anchor so the next turn opens
+    /// a clean backend context.
+    pub async fn reset_session_context_for_continuation(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool, ConversationError> {
+        let row = self
+            .conversation_repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| ConversationError::NotFound {
+                id: conversation_id.to_owned(),
+            })?;
+
+        let _ = self
+            .task_manager
+            .kill(conversation_id, Some(aionui_common::AgentKillReason::TeamContextReset));
+
+        if row.r#type == AgentType::Aionrs.serde_name() {
+            let primary_dir = self.workspace_root.join("aionrs-sessions").join(conversation_id);
+            if tokio::fs::try_exists(&primary_dir).await.unwrap_or(false) {
+                tokio::fs::remove_dir_all(&primary_dir).await.map_err(|error| {
+                    ConversationError::internal(format!("Failed to remove aionrs session state: {error}"))
+                })?;
+            }
+            if let Some(workspace) = serde_json::from_str::<serde_json::Value>(&row.extra)
+                .ok()
+                .and_then(|v| {
+                    v.get("workspace")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .filter(|w| !w.trim().is_empty())
+            {
+                let legacy_dir = std::path::PathBuf::from(workspace)
+                    .join(".aionrs")
+                    .join("sessions")
+                    .join(conversation_id);
+                if tokio::fs::try_exists(&legacy_dir).await.unwrap_or(false) {
+                    tokio::fs::remove_dir_all(&legacy_dir).await.map_err(|error| {
+                        ConversationError::internal(format!("Failed to remove legacy aionrs session state: {error}"))
+                    })?;
+                }
+            }
+            return Ok(true);
+        }
+
+        let _ = self
+            .acp_session_repo
+            .clear_session_id_for_user(user_id, conversation_id)
+            .await
+            .map_err(|error| ConversationError::internal(format!("Failed to clear ACP session anchor: {error}")))?;
+        Ok(true)
+    }
+
     /// Delete a conversation (messages cascade via FK).
     ///
     /// Broadcasts `conversation.listChanged(deleted)`.
@@ -7422,8 +7486,11 @@ impl ConversationService {
                     conversation_id: request.conversation_id.clone(),
                     turn_id,
                     status: ConversationAgentTurnStatus::Failed,
+                    error_code: None,
                     error_message: Some(send_error_display_message(&send_error)),
                     assistant_output: None,
+                    truncated_max_tokens: false,
+                    produced_actionable_output: false,
                     runtime: self.runtime_summary_for(&request.conversation_id).await,
                 });
             }
@@ -7460,8 +7527,11 @@ impl ConversationService {
                 ConversationTurnStatus::Failed => ConversationAgentTurnStatus::Failed,
                 ConversationTurnStatus::Cancelled => ConversationAgentTurnStatus::Cancelled,
             },
+            error_code: result.error_code,
             error_message: result.error_message,
             assistant_output: result.assistant_output,
+            truncated_max_tokens: result.truncated_max_tokens,
+            produced_actionable_output: result.produced_actionable_output,
         })
     }
 

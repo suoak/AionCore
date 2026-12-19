@@ -37,9 +37,9 @@ use aionui_realtime::EventBroadcaster;
 use aionui_team::event_loop::AgentLoopContext;
 use aionui_team::mcp::protocol::{read_frame, write_frame};
 use aionui_team::ports::{
-    AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnSource, AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, NoopNativeSlashCommandPort,
-    SlashCatalogSource, SlashCommandRecognition,
+    AgentTurnCancellationPort, AgentTurnDiagnostics, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome,
+    AgentTurnRequest, AgentTurnSource, AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort,
+    NoopNativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
 };
 use aionui_team::service::TeamSessionService;
 use aionui_team::{TeamAgent, TeamProjectionMessageStore, TeamSession, TeammateRole};
@@ -93,6 +93,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            diagnostics: AgentTurnDiagnostics::default(),
         })
     }
 }
@@ -158,6 +159,7 @@ impl AgentTurnExecutionPort for ErrorBeforeStartTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            diagnostics: AgentTurnDiagnostics::default(),
         })
     }
 }
@@ -222,6 +224,7 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
                 AgentTurnStatus::Completed
             },
             runtime: None,
+            diagnostics: AgentTurnDiagnostics::default(),
         })
     }
 }
@@ -284,6 +287,7 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            diagnostics: AgentTurnDiagnostics::default(),
         })
     }
 }
@@ -322,6 +326,7 @@ impl AgentTurnExecutionPort for BlockingStartTurnPort {
             turn_id: "turn-late-start".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            diagnostics: AgentTurnDiagnostics::default(),
         })
     }
 }

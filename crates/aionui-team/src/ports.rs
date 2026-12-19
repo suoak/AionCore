@@ -224,12 +224,21 @@ impl AgentTurnStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentTurnDiagnostics {
+    pub error_code: Option<aionui_api_types::AgentErrorCode>,
+    pub error_message: Option<String>,
+    pub truncated_max_tokens: bool,
+    pub produced_actionable_output: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentTurnOutcome {
     pub conversation_id: String,
     pub turn_id: String,
     pub status: AgentTurnStatus,
     pub runtime: Option<ConversationRuntimeSummary>,
+    pub diagnostics: AgentTurnDiagnostics,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -243,6 +252,19 @@ pub enum AgentTurnExecutionError {
 #[async_trait]
 pub trait AgentTurnExecutionPort: Send + Sync {
     async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError>;
+
+    /// Reset the underlying backend session context for host-side continuation
+    /// (e.g. a non-compactable team leader recovering from `ContextTooLarge`).
+    ///
+    /// Returns `Ok(true)` when the backend session was cleanly reset and is ready
+    /// for a fresh continuation turn; `Ok(false)` when reset is unsupported.
+    async fn reset_session_context(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+    ) -> Result<bool, AgentTurnExecutionError> {
+        Ok(false)
+    }
 }
 
 #[async_trait]

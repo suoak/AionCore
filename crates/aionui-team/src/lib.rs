@@ -7,6 +7,7 @@ pub mod crash_detection;
 pub mod error;
 pub mod event_loop;
 pub mod events;
+pub mod leader_resilience;
 pub mod mailbox;
 pub mod mcp;
 mod member_runtime;
@@ -44,12 +45,13 @@ pub use message_projection::{
     TeamProjectionSource,
 };
 pub use ports::{
-    AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnSource, AgentTurnStarted, AgentTurnStartedCallback, AgentTurnStatus, BoardWorkItemTimelinePort,
-    ConversationContextUsagePort, NativeSlashCommandPort, NoopBoardWorkItemTimelinePort, NoopNativeSlashCommandPort,
-    SlashCatalogSource, SlashCommandRecognition, SquadWorkItemProvisionPort, SquadWorkItemProvisionRequest,
-    SquadWorkItemWorktreePort, SquadWorktreeError, TeamAssistantCatalogEntry, TeamAssistantCatalogPort,
-    TeamConversationBindingLookup, TeamConversationLookupPort, TeamToolCapabilityPort, UnknownTeamToolCapabilityPort,
+    AgentTurnCancellationPort, AgentTurnDiagnostics, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome,
+    AgentTurnRequest, AgentTurnSource, AgentTurnStarted, AgentTurnStartedCallback, AgentTurnStatus,
+    BoardWorkItemTimelinePort, ConversationContextUsagePort, NativeSlashCommandPort, NoopBoardWorkItemTimelinePort,
+    NoopNativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition, SquadWorkItemProvisionPort,
+    SquadWorkItemProvisionRequest, SquadWorkItemWorktreePort, SquadWorktreeError, TeamAssistantCatalogEntry,
+    TeamAssistantCatalogPort, TeamConversationBindingLookup, TeamConversationLookupPort, TeamToolCapabilityPort,
+    UnknownTeamToolCapabilityPort,
 };
 
 pub use prompt_dump::TeamPromptDumpConfig;

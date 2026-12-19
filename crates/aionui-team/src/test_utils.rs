@@ -411,9 +411,9 @@ pub(crate) mod workspace_harness {
     use async_trait::async_trait;
 
     use crate::ports::{
-        AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-        AgentTurnStarted, AgentTurnStatus, TeamAssistantCatalogEntry, TeamAssistantCatalogPort,
-        TeamConversationBindingLookup, TeamConversationLookupPort,
+        AgentTurnCancellationPort, AgentTurnDiagnostics, AgentTurnExecutionError, AgentTurnExecutionPort,
+        AgentTurnOutcome, AgentTurnRequest, AgentTurnStarted, AgentTurnStatus, TeamAssistantCatalogEntry,
+        TeamAssistantCatalogPort, TeamConversationBindingLookup, TeamConversationLookupPort,
     };
     use crate::provisioning::{
         TeamConversationCreateRequest, TeamConversationCreateResult, TeamConversationProvisioningPort,
@@ -1668,6 +1668,7 @@ pub(crate) mod workspace_harness {
                 turn_id: "turn-test".into(),
                 status: AgentTurnStatus::Completed,
                 runtime: None,
+                diagnostics: AgentTurnDiagnostics::default(),
             })
         }
     }

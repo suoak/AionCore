@@ -13,10 +13,11 @@ use aionui_conversation::{
 use aionui_db::models::{AgentMetadataRow, MessageRow};
 use aionui_db::{IAgentMetadataRepository, IConversationRepository};
 use aionui_team::{
-    AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
-    TeamConversationBindingLookup, TeamConversationCreateRequest, TeamConversationCreateResult,
-    TeamConversationLookupPort, TeamConversationProvisioningPort, TeamError, TeamProjectionMessageStore,
+    AgentTurnCancellationPort, AgentTurnDiagnostics, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome,
+    AgentTurnRequest, AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource,
+    SlashCommandRecognition, TeamConversationBindingLookup, TeamConversationCreateRequest,
+    TeamConversationCreateResult, TeamConversationLookupPort, TeamConversationProvisioningPort, TeamError,
+    TeamProjectionMessageStore,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -143,7 +144,24 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 ConversationAgentTurnStatus::Cancelled => AgentTurnStatus::Completed,
             },
             runtime: Some(outcome.runtime),
+            diagnostics: AgentTurnDiagnostics {
+                error_code: outcome.error_code,
+                error_message: outcome.error_message,
+                truncated_max_tokens: outcome.truncated_max_tokens,
+                produced_actionable_output: outcome.produced_actionable_output,
+            },
         })
+    }
+
+    async fn reset_session_context(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool, AgentTurnExecutionError> {
+        self.conversation_service
+            .reset_session_context_for_continuation(user_id, conversation_id)
+            .await
+            .map_err(map_conversation_turn_error)
     }
 }
 
