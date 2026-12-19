@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.2](https://github.com/suoak/AionCore/compare/v0.6.1...v0.6.2) (2026-12-19)
+
+
+### Features
+
+* **provider-accounts:** add Codex/Claude/Antigravity/Grok adapters and session env injection ([#334](https://github.com/suoak/AionCore/issues/334)) ([aa613b2](https://github.com/suoak/AionCore/commit/aa613b248c69fa456edc339b41150a1a83bf9f64))
+* **provider-accounts:** add unified AI provider accounts foundation ([#333](https://github.com/suoak/AionCore/issues/333)) ([7ece16a](https://github.com/suoak/AionCore/commit/7ece16ad431834a1623081e747593d0905d6ca67))
+* **team:** add runnable enterprise Squad workflow blueprints and task DAG seeding ([#332](https://github.com/suoak/AionCore/issues/332)) ([c467df6](https://github.com/suoak/AionCore/commit/c467df6c587e6264c067441f4a528c81aa8df596))
+* **team:** bound leader wake fan-in and defer excess mailbox messages ([#335](https://github.com/suoak/AionCore/issues/335)) ([7560617](https://github.com/suoak/AionCore/commit/7560617c61da08afdf375d5a411100696a6e41e6))
+* **team:** handle leader MaxTokens empty turns and bounded host-side continuation ([#336](https://github.com/suoak/AionCore/issues/336)) ([63022aa](https://github.com/suoak/AionCore/commit/63022aafcc2e0dd8a59493728b5fea4ce9aaab81))
+* **team:** proactively compact the leader context before a wake when usage crosses 80% ([#331](https://github.com/suoak/AionCore/issues/331)) ([98b4a37](https://github.com/suoak/AionCore/commit/98b4a376da845de3117ef5d593a11000297bd1b8))
+* **team:** record teammate delivery failures on the work-item timeline ([#330](https://github.com/suoak/AionCore/issues/330)) ([02f6d22](https://github.com/suoak/AionCore/commit/02f6d223b2e5e39c6ecee4ab1660b29e38537adf))
+
+
+### Bug Fixes
+
+* **team:** auto-compact then replay when leader context overflows ([#329](https://github.com/suoak/AionCore/issues/329)) ([c5ed5b5](https://github.com/suoak/AionCore/commit/c5ed5b5981ed5e8fcfc22f76df048368f9e43413))
+
 ## [0.6.1](https://github.com/suoak/AionCore/compare/v0.6.0...v0.6.1) (2026-12-06)
 
 ### Behavior Changes
