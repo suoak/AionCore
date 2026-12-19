@@ -5,6 +5,7 @@ pub(crate) mod codex_account_state;
 pub mod custom;
 pub mod preflight;
 pub mod provider_account;
+pub mod provider_account_adapters;
 pub mod provider_health;
 pub mod remote;
 

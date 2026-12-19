@@ -1,5 +1,6 @@
 use crate::cc_switch;
 use crate::manager::acp::mode_normalize::normalize_requested_mode;
+use crate::services::provider_account::ResolvedProviderAccountEnv;
 use crate::shared_kernel::PersistedSessionState;
 use aionui_api_types::{AcpBuildExtra, AgentMetadata};
 use aionui_common::CommandSpec;
@@ -11,6 +12,7 @@ pub(super) struct AcpLaunchPolicyInput<'a> {
     pub config: &'a AcpBuildExtra,
     pub session_snapshot: Option<&'a PersistedSessionState>,
     pub runtime_env: &'a [(String, String)],
+    pub provider_account_env: Option<&'a ResolvedProviderAccountEnv>,
 }
 
 pub(super) fn apply_acp_launch_policy(command_spec: &mut CommandSpec, input: AcpLaunchPolicyInput<'_>) {
@@ -20,7 +22,30 @@ pub(super) fn apply_acp_launch_policy(command_spec: &mut CommandSpec, input: Acp
         initial_mode_from_build_context(input.metadata, input.config, input.session_snapshot).as_deref(),
     );
     append_runtime_env(command_spec, input.runtime_env);
-    append_claude_provider_env(command_spec, input.metadata);
+    if let Some(acct_env) = input.provider_account_env {
+        append_provider_account_env(command_spec, acct_env);
+    }
+    let overrides_cc_switch = input.provider_account_env.is_some_and(|acct| acct.overrides_cc_switch);
+    append_claude_provider_env(command_spec, input.metadata, overrides_cc_switch);
+}
+
+fn append_provider_account_env(command_spec: &mut CommandSpec, acct_env: &ResolvedProviderAccountEnv) {
+    if acct_env.env_vars.is_empty() {
+        return;
+    }
+    let keys: Vec<&str> = acct_env.env_vars.iter().map(|(k, _)| k.as_str()).collect();
+    for (name, value) in &acct_env.env_vars {
+        command_spec.env.retain(|entry| entry.name != *name);
+        command_spec.env.push(aionui_common::EnvVar {
+            name: name.clone(),
+            value: value.clone(),
+        });
+    }
+    tracing::info!(
+        account_id = acct_env.account_id.as_deref().unwrap_or(""),
+        ?keys,
+        "provider_accounts: active managed account env injected into ACP launch"
+    );
 }
 
 fn append_runtime_env(command_spec: &mut CommandSpec, runtime_env: &[(String, String)]) {
@@ -32,8 +57,12 @@ fn append_runtime_env(command_spec: &mut CommandSpec, runtime_env: &[(String, St
     }
 }
 
-fn append_claude_provider_env(command_spec: &mut CommandSpec, metadata: &AgentMetadata) {
+fn append_claude_provider_env(command_spec: &mut CommandSpec, metadata: &AgentMetadata, overrides_cc_switch: bool) {
     if metadata.backend.as_deref() != Some("claude") {
+        return;
+    }
+    if overrides_cc_switch {
+        tracing::info!("provider_accounts: explicit managed Claude account active; skipping cc-switch env injection");
         return;
     }
 
@@ -166,6 +195,7 @@ mod tests {
                 config: &config,
                 session_snapshot: None,
                 runtime_env: &[("AIONUI_CONVERSATION_ID".into(), "conv-1".into())],
+                provider_account_env: None,
             },
         );
 
@@ -212,6 +242,7 @@ mod tests {
                 config: &config,
                 session_snapshot: None,
                 runtime_env: &[],
+                provider_account_env: None,
             },
         );
 
@@ -250,6 +281,7 @@ mod tests {
                 config: &AcpBuildExtra::default(),
                 session_snapshot: Some(&snapshot),
                 runtime_env: &[],
+                provider_account_env: None,
             },
         );
 
@@ -285,6 +317,7 @@ mod tests {
                 config: &config,
                 session_snapshot: None,
                 runtime_env: &[],
+                provider_account_env: None,
             },
         );
 
@@ -306,5 +339,38 @@ mod tests {
             initial_mode_from_build_context(&agent_metadata_with_backend(Some("codex")), &config, Some(&snapshot));
 
         assert_eq!(mode.as_deref(), Some("agent-full-access"));
+    }
+
+    #[test]
+    fn apply_acp_launch_policy_injects_managed_grok_home_env() {
+        let mut command_spec = CommandSpec {
+            command: "grok".into(),
+            args: vec!["--acp".into()],
+            env: vec![],
+            cwd: None,
+        };
+        let metadata = agent_metadata_with_backend(Some("grok"));
+        let config = AcpBuildExtra::default();
+        let acct_env = ResolvedProviderAccountEnv {
+            env_vars: vec![("GROK_HOME".into(), "/data/provider-accounts/grok-1".into())],
+            overrides_cc_switch: false,
+            account_id: Some("grok-1".into()),
+        };
+        apply_acp_launch_policy(
+            &mut command_spec,
+            AcpLaunchPolicyInput {
+                metadata: &metadata,
+                config: &config,
+                session_snapshot: None,
+                runtime_env: &[],
+                provider_account_env: Some(&acct_env),
+            },
+        );
+        assert!(
+            command_spec
+                .env
+                .iter()
+                .any(|entry| entry.name == "GROK_HOME" && entry.value == "/data/provider-accounts/grok-1")
+        );
     }
 }

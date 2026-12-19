@@ -34,6 +34,10 @@ pub(super) struct SlotState {
     pub(super) runtime_constraint: RuntimeConstraint,
     known_unread_message_ids: HashSet<String>,
     delivery_failure_counts: HashMap<String, u8>,
+    /// Mailbox rows a leader wake deferred so the wake stayed bounded.
+    /// They stay unread for a later wake, and `team_read_messages` hides them
+    /// until a later batch claims them again.
+    deferred_from_wake: HashSet<String>,
     removed: bool,
 }
 
@@ -50,6 +54,7 @@ impl SlotState {
             runtime_constraint: RuntimeConstraint::Starting { operation_id: 0 },
             known_unread_message_ids: HashSet::new(),
             delivery_failure_counts: HashMap::new(),
+            deferred_from_wake: HashSet::new(),
             removed: false,
         }
     }
@@ -535,6 +540,11 @@ impl SlotWorkCoordinator {
                 team_run_ids.push(team_run_id.clone());
             }
         }
+        if let Some(slot) = state.slots.get_mut(slot_id) {
+            for message_id in &mailbox_message_ids {
+                slot.deferred_from_wake.remove(message_id);
+            }
+        }
         let batch = WorkBatch {
             batch_id,
             session_generation: self.session_generation.clone(),
@@ -576,6 +586,87 @@ impl SlotWorkCoordinator {
         ReconcileDecision::Claim(batch)
     }
 
+    /// Leader wake fan-in bound: keep only the first keep_count intents of the
+    /// active batch and return the rest to the front of their priority queue, in
+    /// their original order, so the next drain delivers them in a later wake.
+    /// Deferred rows stay unread; nothing is acknowledged or dropped.
+    ///
+    /// Returns the updated batch (which the caller must use from now on), or
+    /// None when the batch is stale or nothing would be deferred.
+    pub(crate) fn defer_batch_tail(&self, batch: &WorkBatch, keep_count: usize) -> Option<WorkBatch> {
+        let mut state = self.lock_state();
+        if !self.is_current_batch(&state, batch) {
+            self.log_stale_batch(batch, "defer_batch_tail");
+            return None;
+        }
+        let slot = state.slots.get(&batch.slot_id).expect("current batch slot exists");
+        let active = slot.active.as_ref().expect("current batch slot has active ownership");
+        // Every claimed intent in a batch carries a mailbox row, so the two lists
+        // stay index-aligned; refuse to split anything that violates that.
+        if keep_count == 0
+            || keep_count >= active.batch.intent_ids.len()
+            || active.batch.intent_ids.len() != active.batch.mailbox_message_ids.len()
+        {
+            return None;
+        }
+        let deferred_intent_ids = active.batch.intent_ids[keep_count..].to_vec();
+        let kept_intent_ids = active.batch.intent_ids[..keep_count].to_vec();
+        let kept_message_ids = active.batch.mailbox_message_ids[..keep_count].to_vec();
+
+        let mut deferred_message_ids = Vec::new();
+        for intent_id in &deferred_intent_ids {
+            if let Some(intent) = state.intents.get_mut(intent_id) {
+                intent.state = WorkIntentState::Queued;
+                if let Some(message_id) = &intent.mailbox_message_id {
+                    deferred_message_ids.push(message_id.clone());
+                }
+            }
+        }
+        let mut kept_team_run_ids = Vec::new();
+        for intent_id in &kept_intent_ids {
+            if let Some(team_run_id) = state
+                .intents
+                .get(intent_id)
+                .and_then(|intent| intent.team_run_id.clone())
+                && !kept_team_run_ids.contains(&team_run_id)
+            {
+                kept_team_run_ids.push(team_run_id);
+            }
+        }
+
+        let slot = state.slots.get_mut(&batch.slot_id).expect("current batch slot exists");
+        let priority = slot
+            .active
+            .as_ref()
+            .expect("active batch exists")
+            .batch
+            .highest_priority;
+        for intent_id in deferred_intent_ids.iter().rev() {
+            slot.queue_mut(priority).push_front(intent_id.clone());
+        }
+        slot.deferred_from_wake.extend(deferred_message_ids);
+        let active = slot.active.as_mut().expect("active batch exists");
+        active.batch.intent_ids = kept_intent_ids;
+        active.batch.mailbox_message_ids = kept_message_ids;
+        active.batch.team_run_ids = kept_team_run_ids;
+        let updated = active.batch.clone();
+        let slot_snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);
+        let summaries = Self::run_summaries_locked(&state, updated.team_run_ids.iter().cloned());
+        drop(state);
+        self.publish_run_summaries(summaries);
+        self.publish_slot_work_snapshot(slot_snapshot);
+        info!(
+            team_id = %self.team_id,
+            session_generation = %self.session_generation,
+            slot_id = %batch.slot_id,
+            batch_id = %batch.batch_id,
+            kept_count = updated.intent_ids.len(),
+            deferred_count = deferred_intent_ids.len(),
+            "team leader wake fan-in bounded; remaining messages deferred to a later wake"
+        );
+        Some(updated)
+    }
+
     /// The batch that currently owns `slot_id`'s turn, if any. Captured at peek
     /// time so a later `observe_messages` can prove it is still talking about
     /// the same turn.
@@ -585,6 +676,16 @@ impl SlotWorkCoordinator {
             .get(slot_id)
             .and_then(|slot| slot.active.as_ref())
             .map(|active| active.batch.batch_id.clone())
+    }
+
+    /// Mailbox rows deferred from an earlier leader wake and not yet claimed again.
+    pub(crate) fn deferred_wake_message_ids(&self, slot_id: &str) -> HashSet<String> {
+        let state = self.lock_state();
+        state
+            .slots
+            .get(slot_id)
+            .map(|slot| slot.deferred_from_wake.clone())
+            .unwrap_or_default()
     }
 
     /// Bind mailbox rows observed through `team_read_messages` to the active
