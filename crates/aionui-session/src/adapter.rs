@@ -15,7 +15,7 @@ use crate::event::{ExitStatusLite, SessionEvent};
 
 mod claude;
 pub(crate) use claude::claude_permission_modes;
-pub use claude::{ClaudeAdapter, is_valid_claude_permission_mode};
+pub use claude::{CLAUDE_COMPACT_BOUNDARY_TAG, ClaudeAdapter, is_valid_claude_permission_mode};
 
 /// How a persistent session process should be started (feature 004 R16/D12/S17).
 /// Backend-agnostic: the adapter translates it into backend flags (claude:

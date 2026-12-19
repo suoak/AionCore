@@ -110,6 +110,20 @@ pub fn build_teammate_prompt_for_transport(
     })
 }
 
+/// Cap each mailbox body in a wake prompt so member fan-in cannot alone
+/// exhaust the leader's context window. Full text remains in the mailbox /
+/// conversation projection; the model can call `team_read_messages` for more.
+pub(crate) const MAX_WAKE_MESSAGE_CHARS: usize = 2_000;
+
+fn truncate_wake_message_content(content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.chars().count() <= MAX_WAKE_MESSAGE_CHARS {
+        return trimmed.to_owned();
+    }
+    let truncated: String = trimmed.chars().take(MAX_WAKE_MESSAGE_CHARS).collect();
+    format!("{truncated}…\n(truncated; full text available via team_read_messages)")
+}
+
 pub fn build_wake_payload(
     agent: &TeamAgent,
     tasks: &[TeamTask],
@@ -126,10 +140,8 @@ pub fn build_wake_payload(
                 MailboxMessageType::IdleNotification => "idle_notification",
                 MailboxMessageType::ShutdownRequest => "shutdown_request",
             };
-            payload.push_str(&format!(
-                "- From `{}` [{}]: {}\n",
-                msg.from_agent_id, type_label, msg.content,
-            ));
+            let body = truncate_wake_message_content(&msg.content);
+            payload.push_str(&format!("- From `{}` [{}]: {}\n", msg.from_agent_id, type_label, body,));
             if let Some(ref summary) = msg.summary {
                 payload.push_str(&format!("  Summary: {summary}\n"));
             }
@@ -467,5 +479,15 @@ mod tests {
         let task = make_task("short", "Short ID Task", TaskStatus::Pending);
         let payload = build_wake_payload(&agent, &[task], &[], &roster(&["lead-1", "worker-1"]));
         assert!(payload.contains("short…"));
+    }
+
+    #[test]
+    fn wake_payload_truncates_long_mailbox_bodies() {
+        let agent = make_lead();
+        let long = "x".repeat(MAX_WAKE_MESSAGE_CHARS + 500);
+        let msg = make_message("w1", &long, MailboxMessageType::Message);
+        let payload = build_wake_payload(&agent, &[], &[msg], &roster(&["lead-1", "w1"]));
+        assert!(payload.contains("truncated; full text available via team_read_messages"));
+        assert!(!payload.contains(&"x".repeat(MAX_WAKE_MESSAGE_CHARS + 1)));
     }
 }
