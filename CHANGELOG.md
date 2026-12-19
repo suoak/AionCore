@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.6.2](https://github.com/suoak/AionCore/compare/v0.6.1...v0.6.2) (2026-12-19)
+
+### Behavior Changes
+
+* **team:** when the leader's context overflows on Claude or Codex, Core compacts the leader session and replays the turn once instead of failing the batch; Aionrs, Antigravity and unknown ACP backends are not auto-compacted, and long teammate mailbox bodies in a leader wake are truncated to 2000 characters ([#329](https://github.com/suoak/AionCore/issues/329)).
+* **team:** a teammate delivery failure is recorded on the linked work item's timeline (member, reason, attempt out of 3, retry or dropped) ([#330](https://github.com/suoak/AionCore/issues/330)).
+* **team:** before a leader wake, the leader context is compacted proactively when persisted usage reaches 80% of a reported window and the backend supports `compact`; Codex and aionrs are not compacted proactively ([#331](https://github.com/suoak/AionCore/issues/331)).
+* **team:** a leader wake delivers at most a bounded number of mailbox messages; the excess stays unread and is deferred to a later wake ([#335](https://github.com/suoak/AionCore/issues/335)).
+* **team:** a leader turn that ends on MaxTokens with no output gets a bounded host-side continuation instead of being left empty ([#336](https://github.com/suoak/AionCore/issues/336)).
+* **team:** leader compaction (proactive or overflow replay) and mailbox deferral are written as `[Leader Context Compacted]` / `[Leader Mailbox Deferred]` `team_system` notices in the leader conversation and mirrored to the linked work-item timeline ([#338](https://github.com/suoak/AionCore/issues/338)).
+* **squads:** new `/api/squads/blueprints` endpoints list, create and launch four built-in enterprise Squad workflow blueprints, and `POST /api/squads/{id}/instantiate` accepts optional `initial_tasks` ([#332](https://github.com/suoak/AionCore/issues/332)).
+* **provider-accounts:** new `/api/provider-accounts` API and migration 087 manage multiple AI provider accounts (Codex, Claude, Antigravity, Grok) without storing plaintext secrets; the active managed account is injected into new sessions ([#333](https://github.com/suoak/AionCore/issues/333), [#334](https://github.com/suoak/AionCore/issues/334)).
+* **provider-accounts:** migration 088 adds a per-provider `auto_switch_on_quota_exhausted` policy (off by default) that switches to the healthiest logged-in account only when real quota data confirms exhaustion; activating an account reports the running sessions that need a restart ([#337](https://github.com/suoak/AionCore/issues/337)).
+
+
+### Features
+
+* **provider-accounts:** add Codex/Claude/Antigravity/Grok adapters and session env injection ([#334](https://github.com/suoak/AionCore/issues/334)) ([aa613b2](https://github.com/suoak/AionCore/commit/aa613b248c69fa456edc339b41150a1a83bf9f64))
+* **provider-accounts:** add opt-in quota auto-failover and running-session restart advisory ([#337](https://github.com/suoak/AionCore/issues/337)) ([27ab120](https://github.com/suoak/AionCore/commit/27ab12004a4433ca531618e66bbb7a1ce751a274))
+* **provider-accounts:** add unified AI provider accounts foundation ([#333](https://github.com/suoak/AionCore/issues/333)) ([7ece16a](https://github.com/suoak/AionCore/commit/7ece16ad431834a1623081e747593d0905d6ca67))
+* **team:** add runnable enterprise Squad workflow blueprints and task DAG seeding ([#332](https://github.com/suoak/AionCore/issues/332)) ([c467df6](https://github.com/suoak/AionCore/commit/c467df6c587e6264c067441f4a528c81aa8df596))
+* **team:** bound leader wake fan-in and defer excess mailbox messages ([#335](https://github.com/suoak/AionCore/issues/335)) ([7560617](https://github.com/suoak/AionCore/commit/7560617c61da08afdf375d5a411100696a6e41e6))
+* **team:** emit leader compaction and mailbox deferral notices ([#338](https://github.com/suoak/AionCore/issues/338)) ([cd3fc34](https://github.com/suoak/AionCore/commit/cd3fc34e9cd4ea19bde3be14eecac527673fb5d2))
+* **team:** handle leader MaxTokens empty turns and bounded host-side continuation ([#336](https://github.com/suoak/AionCore/issues/336)) ([63022aa](https://github.com/suoak/AionCore/commit/63022aafcc2e0dd8a59493728b5fea4ce9aaab81))
+* **team:** proactively compact the leader context before a wake when usage crosses 80% ([#331](https://github.com/suoak/AionCore/issues/331)) ([98b4a37](https://github.com/suoak/AionCore/commit/98b4a376da845de3117ef5d593a11000297bd1b8))
+* **team:** record teammate delivery failures on the work-item timeline ([#330](https://github.com/suoak/AionCore/issues/330)) ([02f6d22](https://github.com/suoak/AionCore/commit/02f6d223b2e5e39c6ecee4ab1660b29e38537adf))
+
+
+### Bug Fixes
+
+* **team:** auto-compact then replay when leader context overflows ([#329](https://github.com/suoak/AionCore/issues/329)) ([c5ed5b5](https://github.com/suoak/AionCore/commit/c5ed5b5981ed5e8fcfc22f76df048368f9e43413))
+
 ## [0.6.1](https://github.com/suoak/AionCore/compare/v0.6.0...v0.6.1) (2026-12-06)
 
 ### Behavior Changes
