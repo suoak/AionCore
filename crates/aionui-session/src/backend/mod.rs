@@ -32,7 +32,8 @@ pub use cli_version::{
     classify as classify_cli_version, parse_version as parse_cli_version, version_drift,
 };
 pub use codex_conn::{
-    CodexConnection, CodexSessionBackend, codex_capabilities, codex_shell_environment_policy_args, slash_command_name,
+    CODEX_CONTEXT_COMPACTION_COMPLETED_TAG, CodexConnection, CodexSessionBackend, codex_capabilities,
+    codex_shell_environment_policy_args, slash_command_name,
 };
 pub use conversation_session::{ConversationSession, MsgStatus, PendingMessage};
 pub use descriptor::{

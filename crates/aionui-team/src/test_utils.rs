@@ -616,6 +616,8 @@ pub(crate) mod workspace_harness {
         /// M8 E7: team_id -> squad_template_id.
         squad_bindings: Mutex<std::collections::HashMap<String, String>>,
         squad_members: Mutex<std::collections::HashMap<String, String>>,
+        /// team_id -> linked work item id (`teams.work_item_id`).
+        work_items: Mutex<std::collections::HashMap<String, String>>,
     }
 
     impl FullMockTeamRepo {
@@ -625,6 +627,7 @@ pub(crate) mod workspace_harness {
                 messages: Mutex::new(Vec::new()),
                 squad_bindings: Mutex::new(std::collections::HashMap::new()),
                 squad_members: Mutex::new(std::collections::HashMap::new()),
+                work_items: Mutex::new(std::collections::HashMap::new()),
             }
         }
 
@@ -644,8 +647,21 @@ pub(crate) mod workspace_harness {
         }
     }
 
+    impl FullMockTeamRepo {
+        pub(crate) fn set_work_item(&self, team_id: &str, work_item_id: &str) {
+            self.work_items
+                .lock()
+                .unwrap()
+                .insert(team_id.to_owned(), work_item_id.to_owned());
+        }
+    }
+
     #[async_trait]
     impl ITeamRepository for FullMockTeamRepo {
+        async fn team_work_item_id(&self, team_id: &str) -> Result<Option<String>, DbError> {
+            Ok(self.work_items.lock().unwrap().get(team_id).cloned())
+        }
+
         async fn create_team(&self, row: &TeamRow) -> Result<(), DbError> {
             self.teams.lock().unwrap().push(row.clone());
             Ok(())

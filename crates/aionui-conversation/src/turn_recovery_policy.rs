@@ -19,6 +19,13 @@ pub enum TurnRecoveryDecision {
         safe_to_auto_replay: bool,
         session_recovery_signal: Option<SessionRecoverySignal>,
     },
+    /// Provider rejected the turn because the prompt exceeded the model context
+    /// window. Compact the session once, then replay the original user content.
+    /// Distinct from `AutoReplayOnce`: context overflow is not retryable by
+    /// itself, and replaying without compacting would fail again immediately.
+    CompactThenReplayOnce {
+        reason: AgentKillReason,
+    },
 }
 
 pub struct TurnRecoveryPolicy;
@@ -38,6 +45,22 @@ impl TurnRecoveryPolicy {
         let session_recovery_signal = classify_session_recovery_signal(outcome);
 
         let decision = if lifecycle == RuntimeLifecycleState::Active
+            && outcome.terminal.is_error()
+            && !already_replayed
+            && error_code == Some(AgentErrorCode::UserLlmProviderContextTooLarge)
+            && backend_supports_slash_compact(agent_type, backend)
+        {
+            // Context overflow cannot be fixed by replaying the same prompt.
+            // Only backends with a real compact mechanism get CompactThenReplayOnce:
+            // Codex thread/compact/start, Claude CLI /compact → compact_boundary,
+            // and aionrs, which runs "/compact" locally as real summarization.
+            // Antigravity and unknown ACP agents are not known to compact on
+            // "/compact" and could treat it as ordinary text, "succeed", then
+            // replay the same overflowing prompt.
+            TurnRecoveryDecision::CompactThenReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+            }
+        } else if lifecycle == RuntimeLifecycleState::Active
             && agent_type == AgentType::Acp
             // A Codex turn may already have performed a mutation before its
             // app-server connection fails, even when no visible output or tool
@@ -115,6 +138,31 @@ fn is_provider_turn_error(error_code: Option<AgentErrorCode>, outcome: &RelayOut
                 | AgentErrorCode::UserLlmProviderEmptyResponse
                 | AgentErrorCode::UserLlmProviderGatewayError
         )
+    )
+}
+
+/// Backends where sending the literal text `/compact` actually shrinks context.
+/// Codex routes it to `thread/compact/start`; Claude's CLI runs a manual
+/// compaction (`compact_boundary` with `trigger: manual`); aionrs executes
+/// `compact` locally. Other ACP agents and Antigravity are not known to.
+pub(crate) fn backend_supports_slash_compact(agent_type: AgentType, backend: Option<&str>) -> bool {
+    // aionrs handles a single text block that is a recognized slash command
+    // locally (AgentEngine::run_with_blocks -> handle_command), and its
+    // compact command runs real summarization (auto::autocompact) and
+    // persists the compacted session. The internal recovery send is the bare
+    // text "/compact" with no files, so it arrives as exactly that one block.
+    if agent_type == AgentType::Aionrs {
+        return true;
+    }
+    if agent_type != AgentType::Acp {
+        return false;
+    }
+    // Codex routes /compact to thread/compact/start; Claude's CLI runs a
+    // manual compaction (compact_boundary with trigger: manual). Other ACP
+    // agents and Antigravity are not known to treat it as compaction.
+    matches!(
+        backend.map(str::to_ascii_lowercase).as_deref(),
+        Some("codex" | "claude" | "claude-code" | "claude_code")
     )
 }
 
@@ -437,5 +485,134 @@ mod tests {
         );
 
         assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+
+    #[test]
+    fn context_too_large_requests_compact_then_replay_even_when_not_retryable() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Acp,
+            Some("codex"),
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(
+            decision,
+            TurnRecoveryDecision::CompactThenReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+            }
+        );
+    }
+
+    #[test]
+    fn context_too_large_does_not_compact_twice() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Acp,
+            Some("claude"),
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            true,
+        );
+
+        assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+    #[test]
+    fn context_too_large_requests_compact_for_aionrs() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Aionrs,
+            None,
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(
+            decision,
+            TurnRecoveryDecision::CompactThenReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+            }
+        );
+    }
+
+    #[test]
+    fn context_too_large_does_not_compact_for_unknown_acp_backend() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Acp,
+            Some("mystery-agent"),
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+
+    #[test]
+    fn context_too_large_requests_compact_for_claude() {
+        let outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderContextTooLarge),
+                retryable: Some(false),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Acp,
+            Some("claude"),
+            SessionLifetime::Persistent,
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(
+            decision,
+            TurnRecoveryDecision::CompactThenReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+            }
+        );
     }
 }

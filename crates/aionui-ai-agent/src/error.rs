@@ -25,6 +25,12 @@ pub enum AgentError {
     ConversationArchived(String),
     #[error("Workspace path is unavailable during execution: {0}")]
     WorkspacePathRuntimeUnavailable(String),
+    #[error("Unsupported operation '{operation}' for backend '{backend}': {message}")]
+    Unsupported {
+        backend: String,
+        operation: String,
+        message: String,
+    },
     #[error("Internal error: {0}")]
     Internal(String),
     #[error(transparent)]
@@ -68,6 +74,14 @@ impl AgentError {
         Self::WorkspacePathRuntimeUnavailable(path.into())
     }
 
+    pub fn unsupported(backend: impl Into<String>, operation: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Unsupported {
+            backend: backend.into(),
+            operation: operation.into(),
+            message: message.into(),
+        }
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
     }
@@ -83,6 +97,7 @@ impl AgentError {
             | Self::Timeout(message)
             | Self::ConversationArchived(message)
             | Self::WorkspacePathRuntimeUnavailable(message)
+            | Self::Unsupported { message, .. }
             | Self::Internal(message) => message.clone(),
             Self::RateLimited => "Rate limited".to_owned(),
             Self::Acp(err) => err.to_string(),

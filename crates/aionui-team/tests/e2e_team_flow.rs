@@ -1863,6 +1863,36 @@ async fn retryable_start_requeues_without_marking_mailbox_read() {
 }
 
 #[tokio::test]
+async fn successful_leader_turn_after_delivery_leaves_slot_idle_not_error() {
+    // Mirrors the post-recovery outcome the conversation layer returns after
+    // CompactThenReplayOnce succeeds: AgentTurnStatus::Completed. The leader
+    // must keep working (Idle), not land in TeammateStatus::Error / fail_batch.
+    let broadcaster = Arc::new(RecordingBroadcaster::new());
+    let turn_port = Arc::new(RecordingTurnPort::default());
+    let requests = turn_port.requests();
+    let session =
+        setup_session_with_runtime_ports(turn_port, Arc::new(NoopCancellationPort), broadcaster.clone()).await;
+
+    session
+        .send_message("user input to team", None)
+        .await
+        .expect("send_message must succeed");
+
+    wait_for_turn_request_count(&requests, 1).await;
+    wait_for_unread_count(&session, "lead-1", 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(
+        session.scheduler().get_status("lead-1").await.unwrap(),
+        aionui_team::TeammateStatus::Idle,
+        "a completed leader turn must not mark the slot Error"
+    );
+    assert_eq!(session.team_run_manager().current_active_run_id(), None);
+
+    session.stop();
+}
+
+#[tokio::test]
 async fn failed_started_turn_preserves_unread_and_retries_successfully() {
     let broadcaster = Arc::new(RecordingBroadcaster::new());
     let turn_port = Arc::new(StartedThenFailedTurnPort::default());

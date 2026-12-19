@@ -7,7 +7,8 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use aionui_ai_agent::{
-    AgentRouterState, AgentService, CodexAccountService, IWorkerTaskManager, RemoteAgentRouterState, RemoteAgentService,
+    AgentRouterState, AgentService, CodexAccountService, IWorkerTaskManager, ProviderAccountService,
+    ProviderAccountsRouterState, RemoteAgentRouterState, RemoteAgentService,
 };
 use aionui_assistant::{
     AgentCenterRouterState, AgentCenterService, AgentWorkflowAgentCancellationOutcome,
@@ -25,13 +26,14 @@ use aionui_cron::{CronEventEmitter, CronRouterState, service::CronServiceDeps};
 use aionui_db::{
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantOverrideRepository, IAssistantPreferenceRepository, IAssistantRepository, IConversationRepository,
-    IMcpServerRepository, IProviderRepository, SqliteAgentMetadataRepository, SqliteAssistantAgentCenterRepository,
-    SqliteAssistantDefinitionRepository, SqliteAssistantDefinitionRevisionRepository, SqliteAssistantOverlayRepository,
-    SqliteAssistantOverrideRepository, SqliteAssistantPreferenceRepository, SqliteAssistantRepository,
-    SqliteClientPreferenceRepository, SqliteConversationRepository, SqliteExperienceArticleRepository,
-    SqliteFeedbackDiagnosticsRepository, SqliteLocalKbRepository, SqliteProviderRepository,
-    SqliteRemoteAgentRepository, SqliteSettingsRepository, SqliteSkillEvolutionProposalRepository,
-    SqliteSkillEvolutionSettingsRepository, SqliteTeamRepository,
+    IMcpServerRepository, IProviderAccountRepository, IProviderRepository, SqliteAgentMetadataRepository,
+    SqliteAssistantAgentCenterRepository, SqliteAssistantDefinitionRepository,
+    SqliteAssistantDefinitionRevisionRepository, SqliteAssistantOverlayRepository, SqliteAssistantOverrideRepository,
+    SqliteAssistantPreferenceRepository, SqliteAssistantRepository, SqliteClientPreferenceRepository,
+    SqliteConversationRepository, SqliteExperienceArticleRepository, SqliteFeedbackDiagnosticsRepository,
+    SqliteLocalKbRepository, SqliteProviderAccountRepository, SqliteProviderRepository, SqliteRemoteAgentRepository,
+    SqliteSettingsRepository, SqliteSkillEvolutionProposalRepository, SqliteSkillEvolutionSettingsRepository,
+    SqliteTeamRepository,
 };
 use aionui_extension::{
     AssistantRuleDispatcher, ExtensionRegistry, ExtensionRouterState, ExtensionStateStore, ExternalPathsManager,
@@ -146,6 +148,7 @@ pub struct ModuleStates {
     pub conversation: ConversationRouterState,
     pub remote_agent: RemoteAgentRouterState,
     pub agent: AgentRouterState,
+    pub provider_accounts: ProviderAccountsRouterState,
 
     pub connection_test: ConnectionTestRouterState,
     pub file: FileRouterState,
@@ -337,7 +340,7 @@ pub async fn build_module_states(
     let agent_service = AgentService::new(
         services.agent_registry.clone(),
         services.event_bus.clone(),
-        provider_repo,
+        provider_repo.clone(),
         encryption_key,
         services.data_dir.clone(),
     );
@@ -445,6 +448,7 @@ pub async fn build_module_states(
         build_skill_evolution_state(services, system.provider_service.clone(), agent_center.service.clone())
     });
     let local_kb = build_module_state_phase(&boot, "local_kb", || build_local_kb_state(services));
+    let provider_service_for_accounts = Arc::new(system.provider_service.clone());
     let mut states = ModuleStates {
         system,
         conversation: build_module_state_phase(&boot, "conversation", || {
@@ -455,6 +459,20 @@ pub async fn build_module_states(
             )
         }),
         remote_agent: build_module_state_phase(&boot, "remote_agent", || build_remote_agent_state(services)),
+        provider_accounts: build_module_state_phase(&boot, "provider_accounts", || {
+            let account_repo: Arc<dyn IProviderAccountRepository> =
+                Arc::new(SqliteProviderAccountRepository::new(pool.clone()));
+            ProviderAccountsRouterState {
+                service: Arc::new(ProviderAccountService::new(
+                    account_repo,
+                    provider_repo.clone(),
+                    provider_service_for_accounts,
+                    codex_account.clone(),
+                    encryption_key,
+                    services.data_dir.clone(),
+                )),
+            }
+        }),
         agent: build_module_state_phase(&boot, "agent", || AgentRouterState {
             agent_registry: services.agent_registry.clone(),
             service: agent_service,
@@ -537,6 +555,16 @@ pub async fn build_module_states(
     services
         .conversation_service
         .with_issue_comment_port(Arc::new(crate::github_issue_source::GhCliIssueComments::new()));
+    // Team leader proactive compaction: read the context usage Core persists
+    // per conversation (acp_session runtime context_usage).
+    states
+        .team
+        .service
+        .with_context_usage_port(Arc::new(AcpSessionContextUsage {
+            repo: Arc::new(aionui_db::SqliteAcpSessionRepository::new(
+                services.database.pool().clone(),
+            )),
+        }));
     // M8 E7-5: Leader eval comments on the linked work-item timeline.
     states
         .team
@@ -1437,6 +1465,29 @@ impl aionui_conversation::board::BoardSquadRunPort for TeamBoardSquadRun {
         if let Err(error) = teams.pause_squad_for_work_item(user_id, work_item_id).await {
             tracing::warn!(work_item_id, %error, "board squad pause on backlog failed");
         }
+    }
+}
+
+/// Leader proactive compaction: persisted per-conversation context usage.
+struct AcpSessionContextUsage {
+    repo: Arc<dyn aionui_db::IAcpSessionRepository>,
+}
+
+#[async_trait::async_trait]
+impl aionui_team::ConversationContextUsagePort for AcpSessionContextUsage {
+    async fn load_context_usage(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<serde_json::Value>, aionui_team::TeamError> {
+        let state = self
+            .repo
+            .load_runtime_state_for_user(user_id, conversation_id)
+            .await
+            .map_err(|error| aionui_team::TeamError::InvalidRequest(format!("context usage read failed: {error}")))?;
+        Ok(state
+            .and_then(|state| state.context_usage_json)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()))
     }
 }
 

@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use super::{AgentIo, BackendAdapter, ManagedProcessIo, SessionSpec};
+
+/// `AdapterSpecific` tag emitted alongside the Heartbeat for claude's
+/// `system{subtype:"compact_boundary"}` frame: proof that a compaction
+/// completed. Mapped to the internal `ContextCompacted` stream signal.
+pub const CLAUDE_COMPACT_BOUNDARY_TAG: &str = "claude_compact_boundary";
 use crate::capability::{Capabilities, CapabilityTier, ModeInfo, SignalSet};
 use crate::event::SessionEvent;
 
@@ -363,7 +368,18 @@ impl ClaudeAdapter {
                 // carries the system prompt and tools — the next turn measured
                 // 23_779, ~20k higher. Different baselines.
                 self.last_call_tokens = None;
-                vec![SessionEvent::Heartbeat]
+                // The boundary is also the proof that this compaction really
+                // happened: a failed / rejected / no-op `/compact` ends with a
+                // success result and no boundary. Forward it as an opaque marker
+                // (reducer no-op) so the session→stream bridge can turn it into
+                // the internal ContextCompacted signal.
+                vec![
+                    SessionEvent::Heartbeat,
+                    SessionEvent::AdapterSpecific {
+                        tag: CLAUDE_COMPACT_BOUNDARY_TAG.to_string(),
+                        payload: v.clone(),
+                    },
+                ]
             }
             // network backoff + the no-chunk compaction window both = liveness.
             "api_retry" | "compacting" => vec![SessionEvent::Heartbeat],
@@ -761,8 +777,15 @@ impl ClaudeAdapter {
             "cancelled" | "aborted_streaming" | "aborted_tools" => TurnOutcome::Cancelled {
                 reason: CancelReason::UserCancel,
             },
-            "max_tokens" | "prompt_too_long" => TurnOutcome::Completed {
+            "max_tokens" => TurnOutcome::Completed {
                 stop_reason: StopReason::Truncated(TruncationKind::MaxTokens),
+            },
+            // Context overflow is NOT ordinary output truncation. Map it to
+            // ContextWindow so the session→stream bridge can surface
+            // UserLlmProviderContextTooLarge and trigger compact-then-replay.
+            // max_tokens stays MaxTokens (model hit its output cap).
+            "prompt_too_long" => TurnOutcome::Completed {
+                stop_reason: StopReason::Truncated(TruncationKind::ContextWindow),
             },
             "max_turns" => TurnOutcome::Completed {
                 stop_reason: StopReason::Truncated(TruncationKind::MaxTurns),
@@ -2075,6 +2098,15 @@ mod tests {
         );
         assert_eq!(
             outcome_of(
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"","terminal_reason":"prompt_too_long"}"#
+            ),
+            TurnOutcome::Completed {
+                stop_reason: StopReason::Truncated(TruncationKind::ContextWindow)
+            },
+            "prompt_too_long → Truncated(ContextWindow), not MaxTokens"
+        );
+        assert_eq!(
+            outcome_of(
                 r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","terminal_reason":"max_turns"}"#
             ),
             TurnOutcome::Completed {
@@ -3162,11 +3194,20 @@ mod tests {
         assert!(sys("init").is_empty(), "init carries no signal");
 
         // network backoff + compaction window → Heartbeat (liveness).
-        for subtype in ["api_retry", "compact_boundary", "compacting"] {
+        for subtype in ["api_retry", "compacting"] {
             assert!(
                 matches!(sys(subtype).as_slice(), [SessionEvent::Heartbeat]),
                 "`{subtype}` must normalize to a single Heartbeat"
             );
+        }
+
+        // compact_boundary → Heartbeat (liveness) PLUS the opaque completion
+        // marker the bridge turns into the internal ContextCompacted signal.
+        match sys("compact_boundary").as_slice() {
+            [SessionEvent::Heartbeat, SessionEvent::AdapterSpecific { tag, .. }] => {
+                assert_eq!(tag, CLAUDE_COMPACT_BOUNDARY_TAG);
+            }
+            other => panic!("expected Heartbeat + compact boundary marker, got {other:?}"),
         }
 
         // unknown subtype → opaque AdapterSpecific tagged `system/<subtype>` (never lost,

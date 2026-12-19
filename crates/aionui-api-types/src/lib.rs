@@ -33,6 +33,7 @@ mod mcp;
 mod office;
 mod project;
 mod provider;
+mod provider_account;
 mod remote_agent;
 mod remote_approval;
 mod response;
@@ -230,6 +231,12 @@ pub use provider::{
     ModelHealthStatus, ModelImageInputCapability, ModelInfo, ModelOpenAiApiMode, ModelSettings, ModelType,
     MultiKeyResult, ProtocolDetectionResponse, ProviderHealthCheckErrorKind, ProviderHealthCheckRequest,
     ProviderHealthCheckResponse, ProviderResponse, SuggestionType, UpdateProviderRequest,
+};
+pub use provider_account::{
+    CreateProviderAccountRequest, DeleteProviderAccountQuery, ProviderAccountAuthState, ProviderAccountHealthView,
+    ProviderAccountKind, ProviderAccountLoginResponse, ProviderAccountView, ProviderAccountsListResponse,
+    ProviderCapabilitiesView, ProviderGroupView, ProviderMultiAccountMode, ProviderQuotaView, ProviderQuotaWindow,
+    TestProviderAccountRequest, TestProviderAccountResponse, UpdateProviderAccountRequest, mask_api_key, mask_email,
 };
 pub use remote_agent::{
     CreateRemoteAgentRequest, HandshakeResponse, RemoteAgentListItem, RemoteAgentResponse,

@@ -90,6 +90,13 @@ fn humanize_ms(ms: i64) -> String {
     }
 }
 
+/// Tip aionrs emits after its `/compact` command really summarized history.
+pub(crate) const AIONRS_COMPACT_COMPLETED_TIP_PREFIX: &str = "Context compacted:";
+/// Tip aionrs emits when `/compact` did nothing because there was too little history.
+pub(crate) const AIONRS_COMPACT_NOOP_TIP: &str = "Context is already compact";
+/// Prefix of the Error event aionrs emits when its `/compact` command fails.
+pub(crate) const AIONRS_COMPACT_FAILED_PREFIX: &str = "Compact failed:";
+
 /// Conservative summary of what happened during one agent send attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnAttemptSummary {
@@ -109,6 +116,24 @@ pub struct TurnAttemptSummary {
     pub saw_actionable_output: bool,
     /// Whether the turn ended with an `ACP_EMPTY_TURN_MAX_TOKENS` truncation tip.
     pub truncated_max_tokens: bool,
+    /// aionrs reports the result of its local `/compact` command as a tip:
+    /// "Context compacted: …" after real summarization. Recorded so the
+    /// orchestrator can tell a compact that shrank context from one that did not.
+    pub aionrs_compact_completed: bool,
+    /// aionrs tip "Context is already compact": the `/compact` command returned
+    /// success without summarizing anything (two or fewer messages).
+    pub aionrs_compact_noop: bool,
+    /// An `Error` event "Compact failed: …" was seen during this attempt. aionrs
+    /// emits it when its compact command fails, then still finishes the turn
+    /// normally, so the terminal alone can read as success if this event is lost.
+    pub aionrs_compact_failed: bool,
+    /// Claude or Codex reported that a compaction completed during this attempt
+    /// (claude `compact_boundary`, codex completed `contextCompaction` item),
+    /// delivered as the internal `ContextCompacted` stream signal. Both backends
+    /// can finish a failed, rejected or interrupted `/compact` turn without an
+    /// error terminal, so the orchestrator replays their compact turns only
+    /// when this is set.
+    pub backend_compact_completed: bool,
 }
 
 impl TurnAttemptSummary {
@@ -127,6 +152,10 @@ impl TurnAttemptSummary {
             self.terminal_error = other.terminal_error.clone();
         }
         self.terminal_error_deferred |= other.terminal_error_deferred;
+        self.aionrs_compact_completed |= other.aionrs_compact_completed;
+        self.aionrs_compact_noop |= other.aionrs_compact_noop;
+        self.aionrs_compact_failed |= other.aionrs_compact_failed;
+        self.backend_compact_completed |= other.backend_compact_completed;
     }
 }
 
@@ -665,6 +694,9 @@ impl StreamRelay {
 
                             if defer_clean_error {
                                 if let AgentStreamEvent::Error(data) = &event {
+                                    if data.message.trim_start().starts_with(AIONRS_COMPACT_FAILED_PREFIX) {
+                                        attempt.aionrs_compact_failed = true;
+                                    }
                                     attempt.terminal_error = Some(data.clone());
                                     attempt.terminal_error_deferred = true;
                                 }
@@ -697,6 +729,9 @@ impl StreamRelay {
                             }
                             self.forward_to_websocket(&event);
                             if let AgentStreamEvent::Error(data) = &event {
+                                if data.message.trim_start().starts_with(AIONRS_COMPACT_FAILED_PREFIX) {
+                                    attempt.aionrs_compact_failed = true;
+                                }
                                 attempt.terminal_error = Some(data.clone());
                             }
                             if !deleting {
@@ -809,6 +844,11 @@ impl StreamRelay {
                             if data.code.as_deref() == Some("ACP_EMPTY_TURN_MAX_TOKENS") {
                                 attempt.truncated_max_tokens = true;
                             }
+                            if data.content.trim() == AIONRS_COMPACT_NOOP_TIP {
+                                attempt.aionrs_compact_noop = true;
+                            } else if data.content.trim_start().starts_with(AIONRS_COMPACT_COMPLETED_TIP_PREFIX) {
+                                attempt.aionrs_compact_completed = true;
+                            }
                             // A card that supersedes itself gets this turn's
                             // running totals before it goes anywhere, so the
                             // live frame and the persisted row agree.
@@ -844,6 +884,13 @@ impl StreamRelay {
                             // Task 3): consumed by the BackgroundStreamWatcher between
                             // turns; inside a turn it is pure bookkeeping. Never
                             // forwarded to the WebSocket.
+                        }
+                        AgentStreamEvent::ContextCompacted => {
+                            // Internal-only proof that claude / codex completed a
+                            // compaction in this attempt (see
+                            // TurnAttemptSummary::backend_compact_completed).
+                            // Never forwarded to the WebSocket, never persisted.
+                            attempt.backend_compact_completed = true;
                         }
                         // Agent session titles. The BackgroundStreamWatcher is the
                         // between-turns consumer, but while it lends its receiver to
@@ -1252,6 +1299,7 @@ impl StreamRelay {
             AgentStreamEvent::WorkflowProgress(_) => "WorkflowProgress",
             AgentStreamEvent::AcpDialectSignal(_) => "AcpDialectSignal",
             AgentStreamEvent::MessageLifecycle(_) => "MessageLifecycle",
+            AgentStreamEvent::ContextCompacted => "ContextCompacted",
         }
     }
 
