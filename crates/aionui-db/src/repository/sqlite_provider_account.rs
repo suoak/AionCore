@@ -2,7 +2,7 @@ use aionui_common::TimestampMs;
 use sqlx::SqlitePool;
 
 use crate::error::DbError;
-use crate::models::{AiProviderAccount, AiProviderAccountSelection};
+use crate::models::{AiProviderAccount, AiProviderAccountPolicy, AiProviderAccountSelection};
 use crate::repository::provider_account::{CreateProviderAccountParams, IProviderAccountRepository};
 
 /// SQLite-backed implementation of [`IProviderAccountRepository`].
@@ -230,6 +230,64 @@ impl IProviderAccountRepository for SqliteProviderAccountRepository {
 
         Ok(res.rows_affected())
     }
+
+    async fn list_policies(&self, user_id: &str) -> Result<Vec<AiProviderAccountPolicy>, DbError> {
+        let rows = sqlx::query_as::<_, AiProviderAccountPolicy>(
+            "SELECT user_id, provider, auto_switch_on_quota_exhausted, updated_at
+             FROM ai_provider_account_policies
+             WHERE user_id = ?
+             ORDER BY provider ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows)
+    }
+
+    async fn get_policy(&self, user_id: &str, provider: &str) -> Result<Option<AiProviderAccountPolicy>, DbError> {
+        let row = sqlx::query_as::<_, AiProviderAccountPolicy>(
+            "SELECT user_id, provider, auto_switch_on_quota_exhausted, updated_at
+             FROM ai_provider_account_policies
+             WHERE user_id = ? AND provider = ?",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row)
+    }
+
+    async fn upsert_policy(
+        &self,
+        user_id: &str,
+        provider: &str,
+        auto_switch_on_quota_exhausted: bool,
+    ) -> Result<AiProviderAccountPolicy, DbError> {
+        let now = aionui_common::now_ms();
+        let flag: i64 = i64::from(auto_switch_on_quota_exhausted);
+        sqlx::query(
+            "INSERT INTO ai_provider_account_policies (user_id, provider, auto_switch_on_quota_exhausted, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id, provider) DO UPDATE SET
+                 auto_switch_on_quota_exhausted = excluded.auto_switch_on_quota_exhausted,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(flag)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(AiProviderAccountPolicy {
+            user_id: user_id.to_string(),
+            provider: provider.to_string(),
+            auto_switch_on_quota_exhausted,
+            updated_at: now,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -371,5 +429,40 @@ mod tests {
         // Deleting the underlying provider row cascades to ai_provider_accounts.
         prov_repo.delete("user-1", &provider.id).await.unwrap();
         assert!(acct_repo.find_by_id("user-1", &acct.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn policy_migration_defaults_and_crud_isolation() {
+        let db = init_database_memory().await.expect("in-memory db");
+        let repo = SqliteProviderAccountRepository::new(db.pool().clone());
+
+        // Initially absent (default opt-in false).
+        assert!(repo.get_policy("user-1", "openai").await.unwrap().is_none());
+        assert!(repo.list_policies("user-1").await.unwrap().is_empty());
+
+        // Upsert enabled for user-1/openai.
+        let enabled = repo.upsert_policy("user-1", "openai", true).await.unwrap();
+        assert_eq!(enabled.user_id, "user-1");
+        assert_eq!(enabled.provider, "openai");
+        assert!(enabled.auto_switch_on_quota_exhausted);
+
+        let fetched = repo.get_policy("user-1", "openai").await.unwrap().unwrap();
+        assert!(fetched.auto_switch_on_quota_exhausted);
+
+        // User isolation: user-2 does not inherit user-1 policy.
+        assert!(repo.get_policy("user-2", "openai").await.unwrap().is_none());
+        assert!(repo.list_policies("user-2").await.unwrap().is_empty());
+
+        // Upsert toggles cleanly back to false and supports multiple providers.
+        let _ = repo.upsert_policy("user-1", "anthropic", true).await.unwrap();
+        let disabled = repo.upsert_policy("user-1", "openai", false).await.unwrap();
+        assert!(!disabled.auto_switch_on_quota_exhausted);
+
+        let all = repo.list_policies("user-1").await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].provider, "anthropic");
+        assert!(all[0].auto_switch_on_quota_exhausted);
+        assert_eq!(all[1].provider, "openai");
+        assert!(!all[1].auto_switch_on_quota_exhausted);
     }
 }

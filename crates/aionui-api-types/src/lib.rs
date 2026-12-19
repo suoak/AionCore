@@ -233,10 +233,12 @@ pub use provider::{
     ProviderHealthCheckResponse, ProviderResponse, SuggestionType, UpdateProviderRequest,
 };
 pub use provider_account::{
-    CreateProviderAccountRequest, DeleteProviderAccountQuery, ProviderAccountAuthState, ProviderAccountHealthView,
-    ProviderAccountKind, ProviderAccountLoginResponse, ProviderAccountView, ProviderAccountsListResponse,
-    ProviderCapabilitiesView, ProviderGroupView, ProviderMultiAccountMode, ProviderQuotaView, ProviderQuotaWindow,
-    TestProviderAccountRequest, TestProviderAccountResponse, UpdateProviderAccountRequest, mask_api_key, mask_email,
+    ActivateProviderAccountResponse, CreateProviderAccountRequest, DeleteProviderAccountQuery,
+    ProviderAccountAuthState, ProviderAccountHealthView, ProviderAccountKind, ProviderAccountLoginResponse,
+    ProviderAccountPolicyView, ProviderAccountView, ProviderAccountsListResponse, ProviderCapabilitiesView,
+    ProviderGroupView, ProviderMultiAccountMode, ProviderQuotaView, ProviderQuotaWindow, TestProviderAccountRequest,
+    TestProviderAccountResponse, UpdateProviderAccountPolicyRequest, UpdateProviderAccountRequest, mask_api_key,
+    mask_email,
 };
 pub use remote_agent::{
     CreateRemoteAgentRequest, HandshakeResponse, RemoteAgentListItem, RemoteAgentResponse,

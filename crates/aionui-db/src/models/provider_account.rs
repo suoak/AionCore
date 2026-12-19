@@ -37,3 +37,12 @@ pub struct AiProviderAccountSelection {
     pub account_id: String,
     pub updated_at: TimestampMs,
 }
+
+/// Row mapping for the `ai_provider_account_policies` table.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct AiProviderAccountPolicy {
+    pub user_id: String,
+    pub provider: String,
+    pub auto_switch_on_quota_exhausted: bool,
+    pub updated_at: TimestampMs,
+}

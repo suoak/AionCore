@@ -69,6 +69,12 @@ pub trait IWorkerTaskManager: Send + Sync {
         Vec::new()
     }
 
+    /// Conversation IDs for active tasks currently running on a specific vendor
+    /// backend owned by `user_id`, returned in deterministic sorted order.
+    fn active_conversation_ids_for_backend(&self, _user_id: &str, _backend: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Kill initialized tasks owned by one vendor backend. Account services
     /// use this to fail closed across an identity change.
     fn kill_backend(&self, _backend: &str, _reason: Option<AgentKillReason>) -> usize {
@@ -89,6 +95,7 @@ pub trait IWorkerTaskManager: Send + Sync {
 struct ManagedAgentTask {
     agent: AgentInstance,
     runtime_capabilities: RuntimeCapabilities,
+    user_id: String,
     backend: Option<String>,
 }
 
@@ -207,6 +214,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // failure the cell stays empty so a later caller can retry.
         let factory = self.factory.clone();
         let runtime_capabilities = options.runtime_capabilities.clone();
+        let user_id = options.context.conversation.user_id.clone();
         let backend = match &options.context.kind {
             crate::session_context::AgentSessionKind::Acp(context) => context.config.backend.clone(),
             crate::session_context::AgentSessionKind::Antigravity(_) => Some("antigravity".into()),
@@ -218,6 +226,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                 Ok::<ManagedAgentTask, AgentError>(ManagedAgentTask {
                     agent,
                     runtime_capabilities,
+                    user_id,
                     backend,
                 })
             })
@@ -311,6 +320,28 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
             .iter()
             .filter_map(|entry| entry.value().get().map(|_| entry.key().clone()))
             .collect()
+    }
+
+    fn active_conversation_ids_for_backend(&self, user_id: &str, backend: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .tasks
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .value()
+                    .get()
+                    .filter(|managed| {
+                        managed.user_id == user_id
+                            && managed
+                                .backend
+                                .as_deref()
+                                .is_some_and(|b| b.eq_ignore_ascii_case(backend))
+                    })
+                    .map(|_| entry.key().clone())
+            })
+            .collect();
+        ids.sort();
+        ids
     }
 
     fn kill_backend(&self, backend: &str, reason: Option<AgentKillReason>) -> usize {
@@ -585,6 +616,7 @@ mod tests {
         ManagedAgentTask {
             agent,
             runtime_capabilities: RuntimeCapabilities::default(),
+            user_id: "user-1".to_owned(),
             backend: None,
         }
     }
@@ -684,6 +716,53 @@ mod tests {
         assert_eq!(mgr.kill_backend("codex", Some(AgentKillReason::AccountChanged)), 1);
         assert!(mgr.get_task("codex-conv").is_none());
         assert!(mgr.get_task("claude-conv").is_some());
+    }
+
+    #[tokio::test]
+    async fn active_conversation_ids_for_backend_filters_by_user_and_backend() {
+        let mgr = make_manager();
+        let mut c1 = make_options("claude-b");
+        c1.context.conversation.user_id = "user-1".into();
+        if let AgentSessionKind::Acp(context) = &mut c1.context.kind {
+            context.config.backend = Some("claude".into());
+        }
+
+        let mut c2 = make_options("claude-a");
+        c2.context.conversation.user_id = "user-1".into();
+        if let AgentSessionKind::Acp(context) = &mut c2.context.kind {
+            context.config.backend = Some("claude".into());
+        }
+
+        let mut c3 = make_options("claude-other-user");
+        c3.context.conversation.user_id = "user-2".into();
+        if let AgentSessionKind::Acp(context) = &mut c3.context.kind {
+            context.config.backend = Some("claude".into());
+        }
+
+        let mut c4 = make_options("codex-1");
+        c4.context.conversation.user_id = "user-1".into();
+        if let AgentSessionKind::Acp(context) = &mut c4.context.kind {
+            context.config.backend = Some("codex".into());
+        }
+
+        mgr.get_or_build_task("claude-b", c1).await.unwrap();
+        mgr.get_or_build_task("claude-a", c2).await.unwrap();
+        mgr.get_or_build_task("claude-other-user", c3).await.unwrap();
+        mgr.get_or_build_task("codex-1", c4).await.unwrap();
+
+        assert_eq!(
+            mgr.active_conversation_ids_for_backend("user-1", "claude"),
+            vec!["claude-a".to_owned(), "claude-b".to_owned()]
+        );
+        assert_eq!(
+            mgr.active_conversation_ids_for_backend("user-2", "claude"),
+            vec!["claude-other-user".to_owned()]
+        );
+        assert_eq!(
+            mgr.active_conversation_ids_for_backend("user-1", "codex"),
+            vec!["codex-1".to_owned()]
+        );
+        assert!(mgr.active_conversation_ids_for_backend("user-1", "grok").is_empty());
     }
 
     #[tokio::test]

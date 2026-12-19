@@ -52,7 +52,7 @@ pub use models::{
     UpsertOverrideParams, UpsertSkillEvolutionSettingsParams, UsageEventRow, UserOrderRow, UserStatus, UserType,
     evolution_auto_apply_allowed, review_status_is_live,
 };
-pub use models::{AiProviderAccount, AiProviderAccountSelection};
+pub use models::{AiProviderAccount, AiProviderAccountPolicy, AiProviderAccountSelection};
 pub use repository::ILocalKbRepository;
 pub use repository::IProviderAccountRepository;
 pub use repository::SqliteAuditEventRepository;

@@ -19,16 +19,18 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use aionui_api_types::{
-    CodexAccountView, CodexAuthState, CodexUsageAvailability, CreateProviderAccountRequest, HealthStatus,
-    ProviderAccountAuthState, ProviderAccountHealthView, ProviderAccountKind, ProviderAccountLoginResponse,
-    ProviderAccountView, ProviderAccountsListResponse, ProviderCapabilitiesView, ProviderGroupView,
-    ProviderHealthCheckRequest, ProviderMultiAccountMode, ProviderQuotaView, ProviderQuotaWindow,
-    TestProviderAccountRequest, TestProviderAccountResponse, UpdateProviderAccountRequest, mask_api_key, mask_email,
+    ActivateProviderAccountResponse, CodexAccountView, CodexAuthState, CodexUsageAvailability,
+    CreateProviderAccountRequest, HealthStatus, ProviderAccountAuthState, ProviderAccountHealthView,
+    ProviderAccountKind, ProviderAccountLoginResponse, ProviderAccountPolicyView, ProviderAccountView,
+    ProviderAccountsListResponse, ProviderCapabilitiesView, ProviderGroupView, ProviderHealthCheckRequest,
+    ProviderMultiAccountMode, ProviderQuotaView, ProviderQuotaWindow, TestProviderAccountRequest,
+    TestProviderAccountResponse, UpdateProviderAccountPolicyRequest, UpdateProviderAccountRequest, mask_api_key,
+    mask_email,
 };
-use aionui_common::decrypt_string;
+use aionui_common::{decrypt_string, now_ms};
 use aionui_db::{
-    AiProviderAccount, CreateProviderAccountParams, DbError, IProviderAccountRepository, IProviderRepository,
-    models::Provider,
+    AiProviderAccount, AuditActorKind, AuditSink, AuditVia, CreateProviderAccountParams, DbError,
+    IProviderAccountRepository, IProviderRepository, NewAuditEvent, models::Provider,
 };
 use aionui_system::ProviderService;
 use async_trait::async_trait;
@@ -39,6 +41,7 @@ use crate::services::provider_account_adapters::{
     AntigravityCliAdapter, ClaudeCliAdapter, CodexAdapter, GrokCliAdapter,
 };
 use crate::services::provider_health::ProviderHealthCheckService;
+use crate::task_manager::IWorkerTaskManager;
 
 pub const SYS_CODEX_ID: &str = "sys:codex";
 pub const SYS_CLAUDE_ID: &str = "sys:claude";
@@ -359,6 +362,8 @@ pub struct ProviderAccountService {
     api_key_adapter: ApiKeyAdapter,
     unsupported_cli_adapter: UnsupportedCliAdapter,
     managed_root: PathBuf,
+    worker_task_manager: Option<Arc<dyn IWorkerTaskManager>>,
+    audit_sink: Option<AuditSink>,
 }
 
 impl ProviderAccountService {
@@ -390,7 +395,22 @@ impl ProviderAccountService {
             },
             unsupported_cli_adapter: UnsupportedCliAdapter,
             managed_root,
+            worker_task_manager: None,
+            audit_sink: None,
         }
+    }
+
+    /// Attaches the runtime worker task manager so account activation can report
+    /// running sessions that require restart to pick up the new account.
+    pub fn with_worker_task_manager(mut self, worker_task_manager: Arc<dyn IWorkerTaskManager>) -> Self {
+        self.worker_task_manager = Some(worker_task_manager);
+        self
+    }
+
+    /// Attaches an audit sink for recording automatic quota-failover events.
+    pub fn with_audit_sink(mut self, audit_sink: AuditSink) -> Self {
+        self.audit_sink = Some(audit_sink);
+        self
     }
 
     /// Returns the managed accounts root directory (<data_dir>/provider-accounts).
@@ -403,6 +423,14 @@ impl ProviderAccountService {
         let persisted = self.account_repo.list(user_id).await.map_err(map_db_error)?;
         let providers = self.provider_repo.list(user_id).await.map_err(map_db_error)?;
         let selections = self.account_repo.list_selections(user_id).await.map_err(map_db_error)?;
+        let policies: HashMap<String, bool> = self
+            .account_repo
+            .list_policies(user_id)
+            .await
+            .map_err(map_db_error)?
+            .into_iter()
+            .map(|p| (normalize_provider_id(&p.provider), p.auto_switch_on_quota_exhausted))
+            .collect();
 
         let mut active_selections: HashMap<String, String> = selections
             .into_iter()
@@ -513,10 +541,15 @@ impl ProviderAccountService {
         let mut groups = Vec::with_capacity(grouped.len());
         for &primary in PRIMARY_PROVIDER_ORDER {
             if let Some(accounts) = grouped.remove(primary) {
+                let capabilities = provider_capabilities(primary);
+                let auto_switch_on_quota_exhausted = capabilities.can_switch
+                    && capabilities.multi_account_mode != ProviderMultiAccountMode::SingleMachine
+                    && policies.get(primary).copied().unwrap_or(false);
                 groups.push(ProviderGroupView {
                     provider: primary.to_owned(),
                     display_name: provider_display_name(primary).to_owned(),
-                    capabilities: provider_capabilities(primary),
+                    capabilities,
+                    auto_switch_on_quota_exhausted,
                     accounts,
                 });
             }
@@ -525,9 +558,14 @@ impl ProviderAccountService {
             if accounts.is_empty() {
                 continue;
             }
+            let capabilities = provider_capabilities(&provider);
+            let auto_switch_on_quota_exhausted = capabilities.can_switch
+                && capabilities.multi_account_mode != ProviderMultiAccountMode::SingleMachine
+                && policies.get(&provider).copied().unwrap_or(false);
             groups.push(ProviderGroupView {
                 display_name: provider_display_name(&provider).to_owned(),
-                capabilities: provider_capabilities(&provider),
+                capabilities,
+                auto_switch_on_quota_exhausted,
                 provider,
                 accounts,
             });
@@ -804,8 +842,10 @@ impl ProviderAccountService {
         Ok(())
     }
 
-    /// Sets the active account for its backend/provider selection key.
-    pub async fn activate(&self, user_id: &str, id: &str) -> Result<ProviderAccountView, AgentError> {
+    /// Sets the active account for its backend/provider selection key and returns
+    /// any currently running sessions on that backend that require restart to pick
+    /// up the new account environment.
+    pub async fn activate(&self, user_id: &str, id: &str) -> Result<ActivateProviderAccountResponse, AgentError> {
         let mut ctx = self.resolve_context(user_id, id).await?;
         let key = selection_key_for(&ctx.provider, ctx.backend.as_deref());
 
@@ -823,7 +863,167 @@ impl ProviderAccountService {
         }
 
         ctx.is_active = true;
-        self.adapter_for(&ctx).view(&ctx).await
+        let account = self.adapter_for(&ctx).view(&ctx).await?;
+        let restart_required_session_ids = match (&self.worker_task_manager, ctx.backend.as_deref()) {
+            (Some(wtm), Some(backend)) => wtm.active_conversation_ids_for_backend(user_id, backend),
+            _ => Vec::new(),
+        };
+        let restart_required_session_count = restart_required_session_ids.len();
+
+        Ok(ActivateProviderAccountResponse {
+            account,
+            restart_required_session_ids,
+            restart_required_session_count,
+        })
+    }
+
+    /// Updates the opt-in quota auto-failover policy for a provider.
+    ///
+    /// Rejects single-account providers (such as Antigravity) with 400 Bad Request.
+    pub async fn update_policy(
+        &self,
+        user_id: &str,
+        raw_provider: &str,
+        req: UpdateProviderAccountPolicyRequest,
+    ) -> Result<ProviderAccountPolicyView, AgentError> {
+        let provider = normalize_provider_id(raw_provider);
+        if provider.is_empty() {
+            return Err(AgentError::bad_request("provider is required"));
+        }
+
+        let caps = provider_capabilities(&provider);
+        if caps.multi_account_mode == ProviderMultiAccountMode::SingleMachine || !caps.can_switch {
+            return Err(AgentError::bad_request(format!(
+                "Provider '{provider}' only supports a single machine-wide account; automatic quota failover is not supported."
+            )));
+        }
+
+        let saved = self
+            .account_repo
+            .upsert_policy(user_id, &provider, req.auto_switch_on_quota_exhausted)
+            .await
+            .map_err(map_db_error)?;
+
+        Ok(ProviderAccountPolicyView {
+            provider: saved.provider,
+            auto_switch_on_quota_exhausted: saved.auto_switch_on_quota_exhausted,
+            updated_at: Some(saved.updated_at),
+        })
+    }
+
+    /// Checks whether the currently active account for `backend` has confirmed
+    /// quota exhaustion while opt-in auto-failover is enabled for its provider.
+    ///
+    /// When triggered, selects and activates the next healthy logged-in account
+    /// (preferring non-exhausted accounts with lowest active `used_percent`) and
+    /// records a diagnostic/audit event. Fails safe (returns `Ok(None)`) when
+    /// disabled, quota is unavailable, reset window has elapsed, or no healthy
+    /// fallback account exists.
+    pub async fn maybe_auto_failover(
+        &self,
+        user_id: &str,
+        backend: &str,
+    ) -> Result<Option<FailoverDecision>, AgentError> {
+        let normalized_backend = backend.trim().to_ascii_lowercase();
+        let Some(spec) = SYSTEM_CLI_SPECS.iter().find(|s| s.backend == normalized_backend) else {
+            return Ok(None);
+        };
+        let provider = spec.provider;
+        let caps = provider_capabilities(provider);
+        if caps.multi_account_mode == ProviderMultiAccountMode::SingleMachine || !caps.can_switch {
+            return Ok(None);
+        }
+
+        let policy_enabled = self
+            .account_repo
+            .get_policy(user_id, provider)
+            .await
+            .map_err(map_db_error)?
+            .map(|p| p.auto_switch_on_quota_exhausted)
+            .unwrap_or(false);
+        if !policy_enabled {
+            return Ok(None);
+        }
+
+        let current_selection = self
+            .account_repo
+            .get_selection(user_id, &normalized_backend)
+            .await
+            .map_err(map_db_error)?;
+        let active_id = current_selection
+            .map(|s| s.account_id)
+            .unwrap_or_else(|| spec.id.to_owned());
+
+        let persisted = self.account_repo.list(user_id).await.map_err(map_db_error)?;
+        let mut candidates: Vec<FailoverAccountCandidate> = Vec::new();
+
+        // Include synthesized system-default account.
+        let sys_ctx = ProviderAccountContext {
+            id: spec.id.to_owned(),
+            user_id: user_id.to_owned(),
+            provider: provider.to_owned(),
+            kind: ProviderAccountKind::CliSystem,
+            backend: Some(normalized_backend.clone()),
+            label: spec.label.to_owned(),
+            home_dir: None,
+            provider_row: None,
+            is_active: active_id == spec.id,
+        };
+        if let Ok(view) = self.adapter_for(&sys_ctx).view(&sys_ctx).await {
+            candidates.push(FailoverAccountCandidate {
+                id: view.id,
+                auth_state: view.auth_state,
+                quota: view.quota,
+            });
+        }
+
+        // Include persisted managed CLI accounts for this backend.
+        for row in persisted.into_iter().filter(|r| {
+            r.kind == ProviderAccountKind::CliManaged.as_str()
+                && r.backend.as_deref() == Some(normalized_backend.as_str())
+        }) {
+            let cached = parse_cached_account_status(row.last_status.as_deref());
+            let live_view = self.view_persisted_row(user_id, &row).await.ok();
+            let auth_state = live_view
+                .as_ref()
+                .map(|v| v.auth_state)
+                .filter(|s| !matches!(s, ProviderAccountAuthState::Unknown))
+                .or_else(|| cached.as_ref().and_then(|c| c.auth_state))
+                .unwrap_or(ProviderAccountAuthState::Unknown);
+            let quota = live_view.and_then(|v| v.quota).or_else(|| cached.and_then(|c| c.quota));
+            candidates.push(FailoverAccountCandidate {
+                id: row.id,
+                auth_state,
+                quota,
+            });
+        }
+
+        let now = now_ms();
+        let Some(target) = select_failover_candidate(&active_id, &candidates, now) else {
+            return Ok(None);
+        };
+
+        if is_system_account_id(&target.id) {
+            self.account_repo
+                .clear_selection(user_id, &normalized_backend)
+                .await
+                .map_err(map_db_error)?;
+        } else {
+            self.account_repo
+                .set_selection(user_id, &normalized_backend, &target.id)
+                .await
+                .map_err(map_db_error)?;
+        }
+
+        let decision = FailoverDecision {
+            from_account_id: active_id,
+            to_account_id: target.id.clone(),
+            provider: provider.to_owned(),
+            backend: normalized_backend,
+            reason: "confirmed_quota_exhausted".to_owned(),
+        };
+        record_auto_failover_event(user_id, &decision, self.audit_sink.as_ref()).await;
+        Ok(Some(decision))
     }
 
     /// Refreshes status for one account.
@@ -835,6 +1035,7 @@ impl ProviderAccountService {
                 "auth_state": view.auth_state,
                 "plan": view.plan,
                 "cli_installed": view.cli_installed,
+                "quota": view.quota,
             }))
             .ok();
             let _ = self
@@ -1016,7 +1217,246 @@ pub fn isolated_home_env_var_for_backend(backend: &str) -> Option<&'static str> 
     }
 }
 
+/// Candidate account input for pure quota-failover selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailoverAccountCandidate {
+    pub id: String,
+    pub auth_state: ProviderAccountAuthState,
+    pub quota: Option<ProviderQuotaView>,
+}
+
+/// Outcome emitted when opt-in quota auto-failover switches the active account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailoverDecision {
+    pub from_account_id: String,
+    pub to_account_id: String,
+    pub provider: String,
+    pub backend: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct CachedAccountStatus {
+    #[serde(default)]
+    auth_state: Option<ProviderAccountAuthState>,
+    #[serde(default)]
+    quota: Option<ProviderQuotaView>,
+}
+
+fn parse_cached_account_status(raw: Option<&str>) -> Option<CachedAccountStatus> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<CachedAccountStatus>(text).ok()
+}
+
+/// Normalizes a quota reset timestamp (Unix seconds or milliseconds) into milliseconds.
+fn normalize_reset_ts_ms(ts: i64) -> i64 {
+    if ts > 1_000_000_000_000 {
+        ts
+    } else {
+        ts.saturating_mul(1000)
+    }
+}
+
+/// Returns `true` if a single quota window is actively confirmed exhausted:
+/// `used_percent >= 100` and `resets_at` (if present) has not yet passed.
+pub fn is_quota_window_exhausted(window: &ProviderQuotaWindow, now_ms: i64) -> bool {
+    if window.used_percent < 100 {
+        return false;
+    }
+    match window.resets_at {
+        Some(resets_at) => normalize_reset_ts_ms(resets_at) > now_ms,
+        None => true,
+    }
+}
+
+/// Returns `true` only when real quota data confirms at least one active window
+/// has reached `used_percent >= 100` whose `resets_at` has not passed.
+/// Returns `false` when quota is unavailable (`None`).
+pub fn is_quota_confirmed_exhausted(quota: Option<&ProviderQuotaView>, now_ms: i64) -> bool {
+    let Some(quota) = quota else {
+        return false;
+    };
+    quota
+        .windows
+        .iter()
+        .any(|window| is_quota_window_exhausted(window, now_ms))
+}
+
+/// Returns the highest `used_percent` among currently active (unexpired) windows,
+/// or `None` when no active window metrics are available.
+pub fn effective_active_used_percent(quota: Option<&ProviderQuotaView>, now_ms: i64) -> Option<i64> {
+    let quota = quota?;
+    quota
+        .windows
+        .iter()
+        .filter(|window| match window.resets_at {
+            Some(resets_at) => normalize_reset_ts_ms(resets_at) > now_ms,
+            None => true,
+        })
+        .map(|window| window.used_percent)
+        .max()
+}
+
+/// Selects the best healthy logged-in fallback account when `active_id` has
+/// confirmed quota exhaustion.
+///
+/// Selection rules:
+/// - Only triggers if `active_id` is present in `candidates` and confirmed exhausted.
+/// - Only considers other accounts with `auth_state == SignedIn` that are not exhausted.
+/// - Prefers accounts with known active `used_percent` (lowest first), then accounts
+///   with unknown quota (`None`), breaking ties deterministically by account ID.
+/// - Returns `None` gracefully when no healthy fallback exists.
+pub fn select_failover_candidate<'a>(
+    active_id: &str,
+    candidates: &'a [FailoverAccountCandidate],
+    now_ms: i64,
+) -> Option<&'a FailoverAccountCandidate> {
+    let active = candidates.iter().find(|c| c.id == active_id)?;
+    if !is_quota_confirmed_exhausted(active.quota.as_ref(), now_ms) {
+        return None;
+    }
+
+    let mut eligible: Vec<(&FailoverAccountCandidate, Option<i64>)> = candidates
+        .iter()
+        .filter(|c| c.id != active_id)
+        .filter(|c| c.auth_state == ProviderAccountAuthState::SignedIn)
+        .filter(|c| !is_quota_confirmed_exhausted(c.quota.as_ref(), now_ms))
+        .map(|c| (c, effective_active_used_percent(c.quota.as_ref(), now_ms)))
+        .collect();
+
+    eligible.sort_by(|(a, a_pct), (b, b_pct)| {
+        let rank_a = match a_pct {
+            Some(pct) => (0u8, *pct),
+            None => (1u8, i64::MAX),
+        };
+        let rank_b = match b_pct {
+            Some(pct) => (0u8, *pct),
+            None => (1u8, i64::MAX),
+        };
+        rank_a.cmp(&rank_b).then_with(|| a.id.cmp(&b.id))
+    });
+
+    eligible.first().map(|(candidate, _)| *candidate)
+}
+
+async fn record_auto_failover_event(user_id: &str, decision: &FailoverDecision, audit_sink: Option<&AuditSink>) {
+    tracing::info!(
+        user_id = %user_id,
+        provider = %decision.provider,
+        backend = %decision.backend,
+        from_account_id = %decision.from_account_id,
+        to_account_id = %decision.to_account_id,
+        reason = %decision.reason,
+        "provider_accounts: auto-failover switched active account after confirmed quota exhaustion"
+    );
+    if let Some(sink) = audit_sink {
+        let event = NewAuditEvent::new(
+            "config.provider_account.auto_failover",
+            AuditActorKind::System,
+            AuditVia::System,
+        )
+        .with_user(user_id)
+        .with_target("provider_account", decision.to_account_id.clone())
+        .with_summary(format!(
+            "Auto-switched {} ({}) from {} to {} due to confirmed quota exhaustion",
+            decision.provider, decision.backend, decision.from_account_id, decision.to_account_id
+        ))
+        .with_diff(serde_json::json!({
+            "provider": decision.provider,
+            "backend": decision.backend,
+            "from_account_id": decision.from_account_id,
+            "to_account_id": decision.to_account_id,
+            "reason": decision.reason,
+        }));
+        sink.record(event).await;
+    }
+}
+
+/// Evaluates opt-in quota auto-failover using cached account statuses stored in
+/// `IProviderAccountRepository`. Fail-safe: any DB error or missing data is a no-op.
+async fn maybe_auto_failover_from_repo(
+    account_repo: &dyn IProviderAccountRepository,
+    user_id: &str,
+    normalized_backend: &str,
+    audit_sink: Option<&AuditSink>,
+) -> Option<FailoverDecision> {
+    let spec = SYSTEM_CLI_SPECS.iter().find(|s| s.backend == normalized_backend)?;
+    let provider = spec.provider;
+    let caps = provider_capabilities(provider);
+    if caps.multi_account_mode == ProviderMultiAccountMode::SingleMachine || !caps.can_switch {
+        return None;
+    }
+
+    let policy_enabled = match account_repo.get_policy(user_id, provider).await {
+        Ok(Some(policy)) => policy.auto_switch_on_quota_exhausted,
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(
+                user_id = %user_id,
+                provider = %provider,
+                error = %err,
+                "provider_accounts: failed to query auto-failover policy; keeping current account"
+            );
+            return None;
+        }
+    };
+    if !policy_enabled {
+        return None;
+    }
+
+    let active_id = match account_repo.get_selection(user_id, normalized_backend).await {
+        Ok(Some(sel)) => sel.account_id,
+        Ok(None) => spec.id.to_owned(),
+        Err(_) => return None,
+    };
+
+    let rows = account_repo.list(user_id).await.ok()?;
+    let candidates: Vec<FailoverAccountCandidate> = rows
+        .into_iter()
+        .filter(|r| {
+            r.kind == ProviderAccountKind::CliManaged.as_str() && r.backend.as_deref() == Some(normalized_backend)
+        })
+        .map(|row| {
+            let cached = parse_cached_account_status(row.last_status.as_deref());
+            FailoverAccountCandidate {
+                id: row.id,
+                auth_state: cached
+                    .as_ref()
+                    .and_then(|c| c.auth_state)
+                    .unwrap_or(ProviderAccountAuthState::Unknown),
+                quota: cached.and_then(|c| c.quota),
+            }
+        })
+        .collect();
+
+    let target = select_failover_candidate(&active_id, &candidates, now_ms())?;
+    if account_repo
+        .set_selection(user_id, normalized_backend, &target.id)
+        .await
+        .is_err()
+    {
+        return None;
+    }
+
+    let decision = FailoverDecision {
+        from_account_id: active_id,
+        to_account_id: target.id.clone(),
+        provider: provider.to_owned(),
+        backend: normalized_backend.to_owned(),
+        reason: "confirmed_quota_exhausted".to_owned(),
+    };
+    record_auto_failover_event(user_id, &decision, audit_sink).await;
+    Some(decision)
+}
+
 /// Resolves the active provider account environment variables for a session launch.
+///
+/// When opt-in `auto_switch_on_quota_exhausted` is enabled for the backend's
+/// provider and the active account's cached quota shows confirmed exhaustion,
+/// automatically fails over to the next healthy logged-in managed account first.
 ///
 /// Fail-safe: on missing selection, `cli_system`, DB error, or invalid/escaped path,
 /// returns an empty `ResolvedProviderAccountEnv` so session startup never injects an
@@ -1031,6 +1471,8 @@ pub async fn resolve_active_account_env(
     let Some(env_var_name) = isolated_home_env_var_for_backend(&normalized_backend) else {
         return ResolvedProviderAccountEnv::default();
     };
+
+    let _ = maybe_auto_failover_from_repo(account_repo, user_id, &normalized_backend, None).await;
 
     let selection = match account_repo.get_selection(user_id, &normalized_backend).await {
         Ok(Some(sel)) => sel,
@@ -1732,7 +2174,7 @@ mod tests {
 
         // Activate managed account -> becomes active for claude backend.
         let activated = svc.activate("user-1", &created.id).await.unwrap();
-        assert!(activated.is_active);
+        assert!(activated.account.is_active);
         let list = svc.list("user-1").await.unwrap();
         assert_eq!(
             list.active_selections.get("claude").map(String::as_str),
@@ -1741,7 +2183,7 @@ mod tests {
 
         // Switching back to sys:claude clears explicit override.
         let sys_back = svc.activate("user-1", SYS_CLAUDE_ID).await.unwrap();
-        assert!(sys_back.is_active);
+        assert!(sys_back.account.is_active);
         let list2 = svc.list("user-1").await.unwrap();
         assert_eq!(
             list2.active_selections.get("claude").map(String::as_str),
@@ -1941,5 +2383,382 @@ mod tests {
             )]
         );
         assert!(!resolved_grok.overrides_cc_switch);
+    }
+
+    #[test]
+    fn failover_selection_handles_confirmed_exhausted_expired_window_and_no_fallback() {
+        let now = 1_700_000_000_000i64; // ms
+        let future_reset_sec = (now / 1000) + 3600;
+        let past_reset_sec = (now / 1000) - 60;
+
+        let exhausted_quota = Some(ProviderQuotaView {
+            availability: Some("limited".to_owned()),
+            ordinary_usage_allowed: Some(false),
+            windows: vec![ProviderQuotaWindow {
+                label: Some("5h".to_owned()),
+                used_percent: 100,
+                resets_at: Some(future_reset_sec),
+                window_duration_mins: Some(300),
+            }],
+            credits_balance: None,
+            credits_unlimited: None,
+            fetched_at: Some(now),
+        });
+
+        let expired_exhausted_quota = Some(ProviderQuotaView {
+            availability: Some("limited".to_owned()),
+            ordinary_usage_allowed: Some(false),
+            windows: vec![ProviderQuotaWindow {
+                label: Some("5h".to_owned()),
+                used_percent: 100,
+                resets_at: Some(past_reset_sec),
+                window_duration_mins: Some(300),
+            }],
+            credits_balance: None,
+            credits_unlimited: None,
+            fetched_at: Some(now),
+        });
+
+        let healthy_70 = Some(ProviderQuotaView {
+            availability: Some("available".to_owned()),
+            ordinary_usage_allowed: Some(true),
+            windows: vec![ProviderQuotaWindow {
+                label: Some("5h".to_owned()),
+                used_percent: 70,
+                resets_at: Some(future_reset_sec),
+                window_duration_mins: Some(300),
+            }],
+            credits_balance: None,
+            credits_unlimited: None,
+            fetched_at: Some(now),
+        });
+
+        let healthy_20 = Some(ProviderQuotaView {
+            availability: Some("available".to_owned()),
+            ordinary_usage_allowed: Some(true),
+            windows: vec![ProviderQuotaWindow {
+                label: Some("5h".to_owned()),
+                used_percent: 20,
+                resets_at: Some(future_reset_sec),
+                window_duration_mins: Some(300),
+            }],
+            credits_balance: None,
+            credits_unlimited: None,
+            fetched_at: Some(now),
+        });
+
+        // 1. Confirmed 100% exhausted -> picks healthy logged-in account with lowest used_percent.
+        let candidates = vec![
+            FailoverAccountCandidate {
+                id: "acct_active".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: exhausted_quota.clone(),
+            },
+            FailoverAccountCandidate {
+                id: "acct_signed_out".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedOut,
+                quota: healthy_20.clone(),
+            },
+            FailoverAccountCandidate {
+                id: "acct_busy".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: healthy_70.clone(),
+            },
+            FailoverAccountCandidate {
+                id: "acct_best".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: healthy_20.clone(),
+            },
+        ];
+        let picked = select_failover_candidate("acct_active", &candidates, now).expect("should pick fallback");
+        assert_eq!(picked.id, "acct_best");
+
+        // 2. Expired reset window -> does NOT switch.
+        let expired_candidates = vec![
+            FailoverAccountCandidate {
+                id: "acct_active".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: expired_exhausted_quota,
+            },
+            FailoverAccountCandidate {
+                id: "acct_best".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: healthy_20.clone(),
+            },
+        ];
+        assert!(select_failover_candidate("acct_active", &expired_candidates, now).is_none());
+
+        // 3. Unavailable quota (None) -> does NOT switch.
+        let no_quota_candidates = vec![
+            FailoverAccountCandidate {
+                id: "acct_active".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: None,
+            },
+            FailoverAccountCandidate {
+                id: "acct_best".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: healthy_20,
+            },
+        ];
+        assert!(select_failover_candidate("acct_active", &no_quota_candidates, now).is_none());
+
+        // 4. No healthy fallback (only signed-out or exhausted peers) -> returns None gracefully.
+        let no_fallback_candidates = vec![
+            FailoverAccountCandidate {
+                id: "acct_active".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: exhausted_quota.clone(),
+            },
+            FailoverAccountCandidate {
+                id: "acct_signed_out".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedOut,
+                quota: None,
+            },
+            FailoverAccountCandidate {
+                id: "acct_also_exhausted".to_owned(),
+                auth_state: ProviderAccountAuthState::SignedIn,
+                quota: exhausted_quota,
+            },
+        ];
+        assert!(select_failover_candidate("acct_active", &no_fallback_candidates, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn policy_crud_rejects_single_account_provider_and_surfaces_in_list() {
+        let (svc, _prov_repo, _tmp) = build_test_service().await;
+
+        // Default is false for all providers.
+        let list = svc.list("user-1").await.unwrap();
+        for g in &list.groups {
+            assert!(!g.auto_switch_on_quota_exhausted, "{} should default false", g.provider);
+        }
+
+        // Toggle via backend alias ("codex" -> "openai").
+        let updated = svc
+            .update_policy(
+                "user-1",
+                "codex",
+                UpdateProviderAccountPolicyRequest {
+                    auto_switch_on_quota_exhausted: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.provider, "openai");
+        assert!(updated.auto_switch_on_quota_exhausted);
+        assert!(updated.updated_at.is_some());
+
+        let list2 = svc.list("user-1").await.unwrap();
+        let openai = list2.groups.iter().find(|g| g.provider == "openai").unwrap();
+        assert!(openai.auto_switch_on_quota_exhausted);
+        let anthropic = list2.groups.iter().find(|g| g.provider == "anthropic").unwrap();
+        assert!(!anthropic.auto_switch_on_quota_exhausted);
+
+        // Single-account provider (antigravity) is rejected cleanly.
+        let err = svc
+            .update_policy(
+                "user-1",
+                "antigravity",
+                UpdateProviderAccountPolicyRequest {
+                    auto_switch_on_quota_exhausted: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn resolve_active_account_env_respects_opt_in_policy_and_auto_fails_over() {
+        let (svc, _prov_repo, tmp) = build_test_service().await;
+        let data_dir = tmp.path();
+
+        let acct_a = svc
+            .create(
+                "user-1",
+                CreateProviderAccountRequest {
+                    provider: "codex".to_owned(),
+                    kind: ProviderAccountKind::CliManaged,
+                    backend: None,
+                    label: "Codex A".to_owned(),
+                    provider_ref_id: None,
+                    api_key_config: None,
+                },
+            )
+            .await
+            .unwrap();
+        let acct_b = svc
+            .create(
+                "user-1",
+                CreateProviderAccountRequest {
+                    provider: "codex".to_owned(),
+                    kind: ProviderAccountKind::CliManaged,
+                    backend: None,
+                    label: "Codex B".to_owned(),
+                    provider_ref_id: None,
+                    api_key_config: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        svc.activate("user-1", &acct_a.id).await.unwrap();
+
+        let future_reset_sec = (now_ms() / 1000) + 7200;
+        let exhausted_status = serde_json::json!({
+            "auth_state": "signed_in",
+            "quota": {
+                "availability": "limited",
+                "ordinary_usage_allowed": false,
+                "windows": [{
+                    "label": "5h",
+                    "used_percent": 100,
+                    "resets_at": future_reset_sec,
+                    "window_duration_mins": 300
+                }]
+            }
+        })
+        .to_string();
+        let healthy_status = serde_json::json!({
+            "auth_state": "signed_in",
+            "quota": {
+                "availability": "available",
+                "ordinary_usage_allowed": true,
+                "windows": [{
+                    "label": "5h",
+                    "used_percent": 15,
+                    "resets_at": future_reset_sec,
+                    "window_duration_mins": 300
+                }]
+            }
+        })
+        .to_string();
+
+        svc.account_repo
+            .update_cached_status("user-1", &acct_a.id, Some(&exhausted_status), Some(now_ms()))
+            .await
+            .unwrap();
+        svc.account_repo
+            .update_cached_status("user-1", &acct_b.id, Some(&healthy_status), Some(now_ms()))
+            .await
+            .unwrap();
+
+        // With opt-in policy DISABLED (default), resolve_active_account_env keeps acct_a.
+        let env_disabled = resolve_active_account_env(svc.account_repo.as_ref(), data_dir, "user-1", "codex").await;
+        assert_eq!(env_disabled.account_id.as_deref(), Some(acct_a.id.as_str()));
+
+        // Enable opt-in policy for openai/codex -> auto-fails over to acct_b!
+        svc.update_policy(
+            "user-1",
+            "codex",
+            UpdateProviderAccountPolicyRequest {
+                auto_switch_on_quota_exhausted: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let env_enabled = resolve_active_account_env(svc.account_repo.as_ref(), data_dir, "user-1", "codex").await;
+        assert_eq!(env_enabled.account_id.as_deref(), Some(acct_b.id.as_str()));
+        assert_eq!(
+            env_enabled.env_vars,
+            vec![(
+                "CODEX_HOME".to_owned(),
+                svc.managed_root().join(&acct_b.id).to_string_lossy().into_owned()
+            )]
+        );
+
+        // Selection in DB was persisted to acct_b.
+        let sel = svc
+            .account_repo
+            .get_selection("user-1", "codex")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sel.account_id, acct_b.id);
+    }
+
+    #[tokio::test]
+    async fn activate_reports_running_sessions_for_matching_user_and_backend() {
+        struct StubTaskManager {
+            entries: Vec<(String, String, String)>, // (user_id, backend, conv_id)
+        }
+
+        #[async_trait]
+        impl IWorkerTaskManager for StubTaskManager {
+            fn get_task(&self, _conversation_id: &str) -> Option<crate::agent_task::AgentInstance> {
+                None
+            }
+            async fn get_or_build_task(
+                &self,
+                _conversation_id: &str,
+                _options: crate::types::BuildTaskOptions,
+            ) -> Result<crate::agent_task::AgentInstance, AgentError> {
+                Err(AgentError::internal("unused"))
+            }
+            fn kill(
+                &self,
+                _conversation_id: &str,
+                _reason: Option<aionui_common::AgentKillReason>,
+            ) -> Result<(), AgentError> {
+                Ok(())
+            }
+            fn kill_and_wait(
+                &self,
+                _conversation_id: &str,
+                _reason: Option<aionui_common::AgentKillReason>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+            async fn clear(&self) {}
+            fn active_count(&self) -> usize {
+                self.entries.len()
+            }
+            fn active_conversation_ids_for_backend(&self, user_id: &str, backend: &str) -> Vec<String> {
+                let mut ids: Vec<String> = self
+                    .entries
+                    .iter()
+                    .filter(|(u, b, _)| u == user_id && b.eq_ignore_ascii_case(backend))
+                    .map(|(_, _, cid)| cid.clone())
+                    .collect();
+                ids.sort();
+                ids
+            }
+            fn collect_idle(&self, _idle_threshold_ms: aionui_common::TimestampMs) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let (svc, _prov_repo, _tmp) = build_test_service().await;
+        let wtm: Arc<dyn IWorkerTaskManager> = Arc::new(StubTaskManager {
+            entries: vec![
+                ("user-1".to_owned(), "claude".to_owned(), "conv-z".to_owned()),
+                ("user-1".to_owned(), "claude".to_owned(), "conv-a".to_owned()),
+                ("user-2".to_owned(), "claude".to_owned(), "conv-other-user".to_owned()),
+                ("user-1".to_owned(), "codex".to_owned(), "conv-codex".to_owned()),
+            ],
+        });
+        let svc = svc.with_worker_task_manager(wtm);
+
+        let claude_acct = svc
+            .create(
+                "user-1",
+                CreateProviderAccountRequest {
+                    provider: "claude".to_owned(),
+                    kind: ProviderAccountKind::CliManaged,
+                    backend: None,
+                    label: "Claude Work".to_owned(),
+                    provider_ref_id: None,
+                    api_key_config: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let resp = svc.activate("user-1", &claude_acct.id).await.unwrap();
+        assert!(resp.account.is_active);
+        assert_eq!(resp.restart_required_session_ids, vec!["conv-a", "conv-z"]);
+        assert_eq!(resp.restart_required_session_count, 2);
     }
 }

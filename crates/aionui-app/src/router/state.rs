@@ -463,14 +463,18 @@ pub async fn build_module_states(
             let account_repo: Arc<dyn IProviderAccountRepository> =
                 Arc::new(SqliteProviderAccountRepository::new(pool.clone()));
             ProviderAccountsRouterState {
-                service: Arc::new(ProviderAccountService::new(
-                    account_repo,
-                    provider_repo.clone(),
-                    provider_service_for_accounts,
-                    codex_account.clone(),
-                    encryption_key,
-                    services.data_dir.clone(),
-                )),
+                service: Arc::new(
+                    ProviderAccountService::new(
+                        account_repo,
+                        provider_repo.clone(),
+                        provider_service_for_accounts,
+                        codex_account.clone(),
+                        encryption_key,
+                        services.data_dir.clone(),
+                    )
+                    .with_worker_task_manager(services.worker_task_manager.clone())
+                    .with_audit_sink(services.audit_sink.clone()),
+                ),
             }
         }),
         agent: build_module_state_phase(&boot, "agent", || AgentRouterState {
