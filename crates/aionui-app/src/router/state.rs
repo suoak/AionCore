@@ -7,7 +7,8 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use aionui_ai_agent::{
-    AgentRouterState, AgentService, CodexAccountService, IWorkerTaskManager, RemoteAgentRouterState, RemoteAgentService,
+    AgentRouterState, AgentService, CodexAccountService, IWorkerTaskManager, ProviderAccountService,
+    ProviderAccountsRouterState, RemoteAgentRouterState, RemoteAgentService,
 };
 use aionui_assistant::{
     AgentCenterRouterState, AgentCenterService, AgentWorkflowAgentCancellationOutcome,
@@ -25,13 +26,14 @@ use aionui_cron::{CronEventEmitter, CronRouterState, service::CronServiceDeps};
 use aionui_db::{
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantOverrideRepository, IAssistantPreferenceRepository, IAssistantRepository, IConversationRepository,
-    IMcpServerRepository, IProviderRepository, SqliteAgentMetadataRepository, SqliteAssistantAgentCenterRepository,
-    SqliteAssistantDefinitionRepository, SqliteAssistantDefinitionRevisionRepository, SqliteAssistantOverlayRepository,
-    SqliteAssistantOverrideRepository, SqliteAssistantPreferenceRepository, SqliteAssistantRepository,
-    SqliteClientPreferenceRepository, SqliteConversationRepository, SqliteExperienceArticleRepository,
-    SqliteFeedbackDiagnosticsRepository, SqliteLocalKbRepository, SqliteProviderRepository,
-    SqliteRemoteAgentRepository, SqliteSettingsRepository, SqliteSkillEvolutionProposalRepository,
-    SqliteSkillEvolutionSettingsRepository, SqliteTeamRepository,
+    IMcpServerRepository, IProviderAccountRepository, IProviderRepository, SqliteAgentMetadataRepository,
+    SqliteAssistantAgentCenterRepository, SqliteAssistantDefinitionRepository,
+    SqliteAssistantDefinitionRevisionRepository, SqliteAssistantOverlayRepository, SqliteAssistantOverrideRepository,
+    SqliteAssistantPreferenceRepository, SqliteAssistantRepository, SqliteClientPreferenceRepository,
+    SqliteConversationRepository, SqliteExperienceArticleRepository, SqliteFeedbackDiagnosticsRepository,
+    SqliteLocalKbRepository, SqliteProviderAccountRepository, SqliteProviderRepository, SqliteRemoteAgentRepository,
+    SqliteSettingsRepository, SqliteSkillEvolutionProposalRepository, SqliteSkillEvolutionSettingsRepository,
+    SqliteTeamRepository,
 };
 use aionui_extension::{
     AssistantRuleDispatcher, ExtensionRegistry, ExtensionRouterState, ExtensionStateStore, ExternalPathsManager,
@@ -146,6 +148,7 @@ pub struct ModuleStates {
     pub conversation: ConversationRouterState,
     pub remote_agent: RemoteAgentRouterState,
     pub agent: AgentRouterState,
+    pub provider_accounts: ProviderAccountsRouterState,
 
     pub connection_test: ConnectionTestRouterState,
     pub file: FileRouterState,
@@ -337,7 +340,7 @@ pub async fn build_module_states(
     let agent_service = AgentService::new(
         services.agent_registry.clone(),
         services.event_bus.clone(),
-        provider_repo,
+        provider_repo.clone(),
         encryption_key,
         services.data_dir.clone(),
     );
@@ -445,6 +448,7 @@ pub async fn build_module_states(
         build_skill_evolution_state(services, system.provider_service.clone(), agent_center.service.clone())
     });
     let local_kb = build_module_state_phase(&boot, "local_kb", || build_local_kb_state(services));
+    let provider_service_for_accounts = Arc::new(system.provider_service.clone());
     let mut states = ModuleStates {
         system,
         conversation: build_module_state_phase(&boot, "conversation", || {
@@ -455,6 +459,20 @@ pub async fn build_module_states(
             )
         }),
         remote_agent: build_module_state_phase(&boot, "remote_agent", || build_remote_agent_state(services)),
+        provider_accounts: build_module_state_phase(&boot, "provider_accounts", || {
+            let account_repo: Arc<dyn IProviderAccountRepository> =
+                Arc::new(SqliteProviderAccountRepository::new(pool.clone()));
+            ProviderAccountsRouterState {
+                service: Arc::new(ProviderAccountService::new(
+                    account_repo,
+                    provider_repo.clone(),
+                    provider_service_for_accounts,
+                    codex_account.clone(),
+                    encryption_key,
+                    services.data_dir.clone(),
+                )),
+            }
+        }),
         agent: build_module_state_phase(&boot, "agent", || AgentRouterState {
             agent_registry: services.agent_registry.clone(),
             service: agent_service,

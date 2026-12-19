@@ -15,6 +15,7 @@ mod message;
 mod oauth_token;
 mod project;
 mod provider;
+mod provider_account;
 mod remote_agent;
 mod skill;
 mod skill_evolution;
@@ -57,6 +58,7 @@ pub use message::MessageRow;
 pub use oauth_token::OAuthTokenRow;
 pub use project::{FolderRow, ProjectExplorerRow, ProjectKind, ProjectRow, Role};
 pub use provider::Provider;
+pub use provider_account::{AiProviderAccount, AiProviderAccountSelection};
 pub use remote_agent::RemoteAgentRow;
 pub use skill::{SkillImportRecordRow, SkillRegistryInstallRow, SkillRow};
 pub use skill_evolution::{

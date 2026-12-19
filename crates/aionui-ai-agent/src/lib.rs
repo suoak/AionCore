@@ -76,7 +76,10 @@ pub use protocol::error::AcpError;
 pub use protocol::events::AgentStreamEvent;
 pub use protocol::send_error::AgentSendError;
 pub use registry::{AgentRegistry, UnavailableReason};
-pub use routes::{AgentRouterState, RemoteAgentRouterState, agent_routes, remote_agent_routes};
+pub use routes::{
+    AgentRouterState, ProviderAccountsRouterState, RemoteAgentRouterState, agent_routes, provider_account_routes,
+    remote_agent_routes,
+};
 pub use runtime_token::{
     RuntimeTokenClaims, RuntimeTokenError, RuntimeTokenIssue, RuntimeTokenScope, RuntimeTokenService,
     TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
@@ -84,6 +87,7 @@ pub use runtime_token::{
 pub use services::AgentAvailabilityFeedbackPort;
 pub use services::AgentService;
 pub use services::CodexAccountService;
+pub use services::ProviderAccountService;
 pub use services::RemoteAgentService;
 pub use session_context::{
     AcpSessionBuildContext, AgentSessionContext, AgentSessionKind, AionrsSessionBuildContext, ConversationContext,
