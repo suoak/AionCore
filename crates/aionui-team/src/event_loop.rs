@@ -191,6 +191,12 @@ enum ExecuteResult {
 }
 
 async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: WakeInput) -> ExecuteResult {
+    // Proactive leader compaction: compact an over-full leader context before
+    // this wake is dispatched. No-op for teammates, slash-command batches, and
+    // sessions without a context-usage reader.
+    if input.agent_role == crate::types::TeammateRole::Lead && !batch.is_command {
+        ctx.session.maybe_proactively_compact_leader(&ctx.slot_id).await;
+    }
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
 
