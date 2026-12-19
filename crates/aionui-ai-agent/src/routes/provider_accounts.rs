@@ -8,8 +8,9 @@ use axum::extract::{Extension, Json, Path, Query, State};
 use axum::routing::{get, patch, post};
 
 use aionui_api_types::{
-    ApiResponse, CreateProviderAccountRequest, DeleteProviderAccountQuery, ProviderAccountLoginResponse,
-    ProviderAccountView, ProviderAccountsListResponse, TestProviderAccountRequest, TestProviderAccountResponse,
+    ActivateProviderAccountResponse, ApiResponse, CreateProviderAccountRequest, DeleteProviderAccountQuery,
+    ProviderAccountLoginResponse, ProviderAccountPolicyView, ProviderAccountView, ProviderAccountsListResponse,
+    TestProviderAccountRequest, TestProviderAccountResponse, UpdateProviderAccountPolicyRequest,
     UpdateProviderAccountRequest,
 };
 use aionui_auth::CurrentUser;
@@ -37,6 +38,10 @@ pub fn provider_account_routes(state: ProviderAccountsRouterState) -> Router {
         )
         .route("/api/provider-accounts/{id}/logout", post(logout_provider_account))
         .route("/api/provider-accounts/{id}/test", post(test_provider_account))
+        .route(
+            "/api/provider-accounts/providers/{provider}/policy",
+            patch(update_provider_account_policy),
+        )
         .with_state(state)
 }
 
@@ -95,10 +100,25 @@ async fn activate_provider_account(
     State(state): State<ProviderAccountsRouterState>,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
-) -> Result<Json<ApiResponse<ProviderAccountView>>, ApiError> {
+) -> Result<Json<ApiResponse<ActivateProviderAccountResponse>>, ApiError> {
     let data = state
         .service
         .activate(&user.id, &id)
+        .await
+        .map_err(agent_error_to_api_error)?;
+    Ok(Json(ApiResponse::ok(data)))
+}
+
+async fn update_provider_account_policy(
+    State(state): State<ProviderAccountsRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(provider): Path<String>,
+    payload: Result<Json<UpdateProviderAccountPolicyRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ProviderAccountPolicyView>>, ApiError> {
+    let Json(req) = payload.map_err(ApiError::from)?;
+    let data = state
+        .service
+        .update_policy(&user.id, &provider, req)
         .await
         .map_err(agent_error_to_api_error)?;
     Ok(Json(ApiResponse::ok(data)))

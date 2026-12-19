@@ -96,6 +96,7 @@ const fn approval(
 }
 
 const ID: &[&str] = &["id"];
+const PROVIDER: &[&str] = &["provider"];
 const NONE: &[&str] = &[];
 
 /// Audited routes. Read-only POSTs (test-connection, detect, read, scan, …)
@@ -234,6 +235,13 @@ const AUDIT_RULES: &[AuditRule] = &[
         "config.provider_account.logout",
         "provider_account",
         ID,
+    ),
+    rule(
+        "PATCH",
+        "/api/provider-accounts/providers/{provider}/policy",
+        "config.provider_account.policy_update",
+        "provider_account_policy",
+        PROVIDER,
     ),
     rule(
         "POST",

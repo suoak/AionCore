@@ -175,6 +175,11 @@ pub struct ProviderGroupView {
     pub display_name: String,
     pub accounts: Vec<ProviderAccountView>,
     pub capabilities: ProviderCapabilitiesView,
+    /// Opt-in policy: when `true`, confirmed 100% quota exhaustion on the active
+    /// account automatically fails over to the next healthy logged-in account.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub auto_switch_on_quota_exhausted: bool,
 }
 
 /// Response for `GET /api/provider-accounts`.
@@ -208,6 +213,36 @@ pub struct CreateProviderAccountRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateProviderAccountRequest {
     pub label: String,
+}
+
+/// Request for `PATCH /api/provider-accounts/providers/{provider}/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProviderAccountPolicyRequest {
+    pub auto_switch_on_quota_exhausted: bool,
+}
+
+/// Response for `PATCH /api/provider-accounts/providers/{provider}/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccountPolicyView {
+    pub provider: String,
+    pub auto_switch_on_quota_exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+/// Response for `POST /api/provider-accounts/{id}/activate`.
+///
+/// Flattens `ProviderAccountView` so existing clients reading account fields
+/// directly from `data` remain 100% backward-compatible, while newer clients
+/// can inspect `restart_required_session_ids` and `restart_required_session_count`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivateProviderAccountResponse {
+    #[serde(flatten)]
+    pub account: ProviderAccountView,
+    #[serde(default)]
+    pub restart_required_session_ids: Vec<String>,
+    #[serde(default)]
+    pub restart_required_session_count: usize,
 }
 
 /// Query params for `DELETE /api/provider-accounts/{id}`.

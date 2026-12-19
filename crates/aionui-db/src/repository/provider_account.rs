@@ -1,7 +1,7 @@
 use aionui_common::TimestampMs;
 
 use crate::error::DbError;
-use crate::models::{AiProviderAccount, AiProviderAccountSelection};
+use crate::models::{AiProviderAccount, AiProviderAccountPolicy, AiProviderAccountSelection};
 
 /// Data access abstraction for `ai_provider_accounts` and `ai_provider_account_selection`.
 #[async_trait::async_trait]
@@ -56,6 +56,20 @@ pub trait IProviderAccountRepository: Send + Sync {
 
     /// Clears any active account selections pointing at `account_id` for a user.
     async fn clear_selections_for_account(&self, user_id: &str, account_id: &str) -> Result<u64, DbError>;
+
+    /// List all per-provider failover policies for a user.
+    async fn list_policies(&self, user_id: &str) -> Result<Vec<AiProviderAccountPolicy>, DbError>;
+
+    /// Get the failover policy for a specific user and canonical provider.
+    async fn get_policy(&self, user_id: &str, provider: &str) -> Result<Option<AiProviderAccountPolicy>, DbError>;
+
+    /// Upsert the failover policy for a specific user and canonical provider.
+    async fn upsert_policy(
+        &self,
+        user_id: &str,
+        provider: &str,
+        auto_switch_on_quota_exhausted: bool,
+    ) -> Result<AiProviderAccountPolicy, DbError>;
 }
 
 /// Parameters for creating a new persisted provider account.
