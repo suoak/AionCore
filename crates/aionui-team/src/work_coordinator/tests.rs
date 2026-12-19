@@ -1195,3 +1195,53 @@ fn command_during_running_batch_queues_without_preemption() {
     assert!(second.is_command);
     assert_eq!(second.mailbox_message_ids, vec!["c2"]);
 }
+
+#[test]
+fn defer_batch_tail_returns_tail_to_queue_front_in_order() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    for id in ["m1", "m2", "m3", "m4"] {
+        enqueue(&coordinator, WorkSource::McpSendMessage, id);
+    }
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("messages must be claimable");
+    };
+    assert_eq!(batch.mailbox_message_ids, vec!["m1", "m2", "m3", "m4"]);
+
+    assert!(coordinator.defer_batch_tail(&batch, 0).is_none());
+    assert!(coordinator.defer_batch_tail(&batch, 4).is_none());
+    let updated = coordinator.defer_batch_tail(&batch, 2).expect("tail must be deferred");
+    assert_eq!(updated.mailbox_message_ids, vec!["m1", "m2"]);
+    assert_eq!(updated.intent_ids, batch.intent_ids[..2]);
+    assert_eq!(
+        coordinator
+            .slot_snapshot("lead-1")
+            .unwrap()
+            .active_batch
+            .unwrap()
+            .mailbox_message_ids,
+        vec!["m1", "m2"]
+    );
+
+    // Work that arrives while the bounded turn runs queues behind the deferred tail.
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m5");
+    assert_eq!(coordinator.complete_batch(&updated), CommitResult::Committed);
+
+    let ReconcileDecision::Claim(next) = coordinator.next("lead-1") else {
+        panic!("deferred messages must be claimable next");
+    };
+    assert_eq!(next.mailbox_message_ids, vec!["m3", "m4", "m5"]);
+}
+
+#[test]
+fn defer_batch_tail_ignores_a_stale_batch() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m1");
+    enqueue(&coordinator, WorkSource::McpSendMessage, "m2");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("messages must be claimable");
+    };
+    assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
+    assert!(coordinator.defer_batch_tail(&batch, 1).is_none());
+}
