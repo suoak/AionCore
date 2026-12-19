@@ -23,6 +23,7 @@ pub mod scheduler;
 pub mod service;
 pub mod session;
 pub mod squad;
+pub mod squad_blueprints;
 pub mod task_board;
 pub mod team_run;
 #[cfg(test)]
@@ -47,9 +48,10 @@ pub use ports::{
     AgentTurnCancellationPort, AgentTurnDiagnostics, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome,
     AgentTurnRequest, AgentTurnSource, AgentTurnStarted, AgentTurnStartedCallback, AgentTurnStatus,
     BoardWorkItemTimelinePort, ConversationContextUsagePort, NativeSlashCommandPort, NoopBoardWorkItemTimelinePort,
-    NoopNativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition, SquadWorkItemWorktreePort,
-    SquadWorktreeError, TeamAssistantCatalogEntry, TeamAssistantCatalogPort, TeamConversationBindingLookup,
-    TeamConversationLookupPort, TeamToolCapabilityPort, UnknownTeamToolCapabilityPort,
+    NoopNativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition, SquadWorkItemProvisionPort,
+    SquadWorkItemProvisionRequest, SquadWorkItemWorktreePort, SquadWorktreeError, TeamAssistantCatalogEntry,
+    TeamAssistantCatalogPort, TeamConversationBindingLookup, TeamConversationLookupPort, TeamToolCapabilityPort,
+    UnknownTeamToolCapabilityPort,
 };
 
 pub use prompt_dump::TeamPromptDumpConfig;

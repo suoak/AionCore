@@ -300,3 +300,109 @@ async fn newest_instance_wins_and_relay_pushes_deduplicated_squad_run_changes() 
 
     ctx.services.database.close().await;
 }
+
+#[tokio::test]
+async fn enterprise_squad_blueprint_launch_spawns_team_creates_board_card_and_seeds_dag() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let mut ctx = Ctx {
+        app,
+        services,
+        token,
+        csrf,
+    };
+    ensure_assistants(&mut ctx).await;
+    // Feature Delivery blueprint needs 4 distinct eligible assistants (1 leader + 3 roles).
+    for (id, name) in [
+        ("squad-bp-arch", "Architect Assistant"),
+        ("squad-bp-rev", "Reviewer Assistant"),
+    ] {
+        let (s, v) = ctx
+            .call(
+                "POST",
+                "/api/assistants",
+                Some(json!({ "id": id, "name": name, "agent_id": AGENT_ID })),
+            )
+            .await;
+        assert!(s == StatusCode::CREATED || s == StatusCode::CONFLICT, "{s} {v}");
+    }
+
+    // 1. Blueprint catalog reports live readiness.
+    let (s, v) = ctx.call("GET", "/api/squads/blueprints", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let fd = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == "feature-delivery")
+        .expect("feature-delivery blueprint present");
+    assert_eq!(fd["ready"], true, "{fd}");
+    assert_eq!(fd["missing_assistants"], 0);
+
+    // 2. One-shot launch: creates Squad template, creates & assigns E6 work item
+    //    in `todo`, spawns Team with Leader + 3 role members, and seeds 3-task DAG.
+    let (s, v) = ctx
+        .call(
+            "POST",
+            "/api/squads/blueprints/feature-delivery/launch",
+            Some(json!({
+                "objective": "Ship enterprise audit log export with CSV and JSON formats",
+                "leader_mode": "route_and_work"
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let data = &v["data"];
+    assert_eq!(data["blueprint_id"], "feature-delivery");
+    let squad_id = data["squad_template"]["id"].as_str().unwrap().to_owned();
+    let work_item_id = data["work_item_id"].as_str().unwrap().to_owned();
+    let team_id = data["team"]["id"].as_str().unwrap().to_owned();
+    let seeded = data["seeded_tasks"].as_array().unwrap();
+    assert_eq!(seeded.len(), 3, "{data}");
+
+    // Verify real DAG dependency chain: task 1 blocked_by [task 0], task 2 blocked_by [task 1].
+    let t0 = seeded[0]["id"].as_str().unwrap();
+    let t1 = seeded[1]["id"].as_str().unwrap();
+    assert!(seeded[0]["blocked_by"].as_array().unwrap().is_empty());
+    assert_eq!(seeded[1]["blocked_by"], json!([t0]));
+    assert_eq!(seeded[2]["blocked_by"], json!([t1]));
+    // Every seeded task has a real spawned slot_id owner matching its role.
+    let slot_ids: Vec<&str> = data["team"]["assistants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["slot_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(slot_ids.len(), 4);
+    for task in seeded {
+        let owner = task["owner"].as_str().expect("seeded task owner slot");
+        assert!(slot_ids.contains(&owner), "owner {owner} not in {slot_ids:?}");
+    }
+
+    // 3. Task board card exists in `todo`, assigned to the Squad, and IMMEDIATELY
+    //    projects `squad_run` in `waiting_backlog` because starter tasks were seeded.
+    let card = ctx.board_card(&work_item_id).await;
+    assert_eq!(card["board_status"], "todo", "{card}");
+    assert_eq!(card["assignee"]["kind"], "squad", "{card}");
+    assert_eq!(card["assignee"]["id"], squad_id, "{card}");
+    assert_eq!(card["squad_run"]["team_id"], team_id, "{card}");
+    assert_eq!(card["squad_run"]["state"], "waiting_backlog", "{card}");
+
+    // 4. Repeating default launch reuses the existing Squad template cleanly
+    //    instead of failing with squad_name_conflict.
+    let (s, v2) = ctx
+        .call(
+            "POST",
+            "/api/squads/blueprints/feature-delivery/launch",
+            Some(json!({
+                "objective": "Add webhook retry backoff"
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v2}");
+    assert_eq!(v2["data"]["squad_template"]["id"], squad_id);
+    assert_ne!(v2["data"]["team"]["id"], team_id);
+    assert_ne!(v2["data"]["work_item_id"], work_item_id);
+
+    ctx.services.database.close().await;
+}

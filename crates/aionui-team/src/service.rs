@@ -908,6 +908,72 @@ impl TeamSessionService {
         }
     }
 
+    /// Seeds ordered starter workflow tasks into a freshly instantiated Squad
+    /// team's task board, wiring `depends_on` indices to real `blocked_by` task
+    /// ids and mapping `owner_role` to the matching spawned agent `slot_id`.
+    /// Each created task broadcasts `team.taskChanged` so the board relay
+    /// immediately projects `squad_run` onto any linked work item.
+    pub async fn seed_workflow_tasks(
+        &self,
+        user_id: &str,
+        team: &TeamResponse,
+        tasks: &[aionui_api_types::SquadSeedTaskInput],
+    ) -> Result<Vec<TeamTaskResponse>, TeamError> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let emitter = Arc::new(TeamEventEmitter::new(
+            team.id.clone(),
+            user_id.to_owned(),
+            self.broadcaster.clone(),
+        ));
+        let board =
+            crate::task_board::TaskBoard::new_for_user(self.repo.clone(), user_id.to_owned()).with_events(emitter);
+
+        let mut created_ids: Vec<String> = Vec::with_capacity(tasks.len());
+        let mut responses: Vec<TeamTaskResponse> = Vec::with_capacity(tasks.len());
+
+        for (idx, item) in tasks.iter().enumerate() {
+            let mut blocked_by: Vec<String> = Vec::with_capacity(item.depends_on.len());
+            for &dep_idx in &item.depends_on {
+                if dep_idx >= idx {
+                    return Err(TeamError::InvalidRequest(format!(
+                        "seed task {idx} depends_on index {dep_idx} must reference an earlier task"
+                    )));
+                }
+                let dep_id = &created_ids[dep_idx];
+                if !blocked_by.contains(dep_id) {
+                    blocked_by.push(dep_id.clone());
+                }
+            }
+            let owner_slot = item.owner_role.as_deref().and_then(|role| {
+                let needle = role.trim();
+                if needle.is_empty() {
+                    return None;
+                }
+                if needle.eq_ignore_ascii_case("leader") || needle.eq_ignore_ascii_case("lead") {
+                    team.assistants
+                        .iter()
+                        .find(|a| a.role == "lead")
+                        .map(|a| a.slot_id.as_str())
+                } else {
+                    team.assistants
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(needle))
+                        .map(|a| a.slot_id.as_str())
+                }
+            });
+            let description = item.description.as_deref().map(str::trim).filter(|d| !d.is_empty());
+            let task = board
+                .create_task(&team.id, item.subject.trim(), description, owner_slot, &blocked_by)
+                .await?;
+            created_ids.push(task.id.clone());
+            responses.push(task_to_response(&task));
+        }
+
+        Ok(responses)
+    }
+
     pub async fn add_agent(
         &self,
         user_id: &str,
