@@ -52,9 +52,12 @@ pub use models::{
     UpsertOverrideParams, UpsertSkillEvolutionSettingsParams, UsageEventRow, UserOrderRow, UserStatus, UserType,
     evolution_auto_apply_allowed, review_status_is_live,
 };
+pub use models::{AiProviderAccount, AiProviderAccountSelection};
 pub use repository::ILocalKbRepository;
+pub use repository::IProviderAccountRepository;
 pub use repository::SqliteAuditEventRepository;
 pub use repository::SqliteLocalKbRepository;
+pub use repository::SqliteProviderAccountRepository;
 pub use repository::SqliteUserDeviceRepository;
 pub use repository::approval_request::{ApprovalRequestRow, NewApprovalRequest, RemoteApproverRow};
 pub use repository::audit_event::{
@@ -78,6 +81,7 @@ pub use repository::governance::{
 pub use repository::mcp_server::{CreateMcpServerParams, UpdateMcpServerParams};
 pub use repository::oauth_token::UpsertOAuthTokenParams;
 pub use repository::provider::{CreateProviderParams, UpdateProviderParams};
+pub use repository::provider_account::CreateProviderAccountParams;
 pub use repository::remote_agent::{CreateRemoteAgentParams, UpdateRemoteAgentParams};
 pub use repository::skill::{CreateSkillImportRecordParams, UpsertSkillParams, UpsertSkillRegistryInstallParams};
 pub use repository::skill_source::{
