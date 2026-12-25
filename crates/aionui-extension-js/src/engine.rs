@@ -57,8 +57,13 @@ fn settle<'js>(
                 }
                 *jobs += 1;
                 // Context already owns the runtime lock: do not use Runtime::execute_pending_job.
-                // This API doesn't expose unrelated job errors; target-promise state is authoritative.
-                if !ctx.execute_pending_job() {
+                // rquickjs 0.15 replaced the single-step `Ctx::execute_pending_job` with
+                // `Ctx::drain_jobs`, which runs jobs until the queue is empty or a job throws.
+                // Unrelated job errors are ignored; target-promise state stays authoritative.
+                // `Ok` means the queue is empty: if the target is still pending, nothing can
+                // settle it. `Err` means a job threw and the drain stopped; later jobs may
+                // remain, so re-check the target on the next iteration.
+                if ctx.drain_jobs().is_ok() && promise.state() == PromiseState::Pending {
                     return Err("promise_pending");
                 }
             }

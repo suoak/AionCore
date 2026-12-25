@@ -3,7 +3,7 @@
 These notices cover the newly linked experimental engine components, not a full
 workspace dependency inventory. Include them with experimental engine distributions.
 
-## rquickjs 0.14.0
+## rquickjs 0.15.0
 
 MIT License
 
@@ -29,7 +29,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-## QuickJS-NG vendored by rquickjs-sys 0.14.0
+## QuickJS-NG vendored by rquickjs-sys 0.15.0
 
 The MIT License (MIT)
 
