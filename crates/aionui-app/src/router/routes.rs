@@ -538,6 +538,7 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
         crate::router::antigravity_hook::AntigravityHookRouterState {
             task_manager: services.worker_task_manager.clone(),
             tokens: services.antigravity_hook_tokens.clone(),
+            conversation_service: Some(Arc::new(services.conversation_service.clone())),
         },
     );
 

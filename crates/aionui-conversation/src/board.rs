@@ -298,6 +298,7 @@ fn item_response(row: TaskBoardItemRow) -> Result<TaskBoardItemResponse, Convers
         plan_first: row.plan_first != 0,
         queued_at: row.queued_at,
         delivery,
+        release_lock: None,
     })
 }
 
@@ -443,6 +444,7 @@ impl ConversationService {
     /// Fills `latest_plan`, and `squad_run` on cards assigned to a Squad.
     async fn decorate_squad_run(&self, user_id: &str, item: &mut TaskBoardItemResponse) {
         self.decorate_latest_plans(user_id, std::slice::from_mut(item)).await;
+        self.decorate_release_lock(user_id, std::slice::from_mut(item)).await;
         if !assigned_to_squad(item) {
             return;
         }
@@ -576,6 +578,7 @@ impl ConversationService {
             .collect();
         let mut items = rows.into_iter().map(item_response).collect::<Result<Vec<_>, _>>()?;
         self.decorate_latest_plans(user_id, &mut items).await;
+        self.decorate_release_lock(user_id, &mut items).await;
         for mut item in items {
             if assigned_to_squad(&item)
                 && let Some(port) = self.board_squad_run_port()

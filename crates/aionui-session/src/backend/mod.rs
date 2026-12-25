@@ -147,6 +147,16 @@ pub trait SessionBackend: Send + Sync {
     async fn request_external_permission(&self, _tool_name: String, _input: serde_json::Value) -> PermissionDecision {
         PermissionDecision::Denied
     }
+
+    /// Like `request_external_permission`, but MUST NOT be bypassed by full-auto mode
+    /// (used by the release lock when an agent attempts push/publish/outbound actions).
+    async fn request_external_permission_forced(
+        &self,
+        tool_name: String,
+        input: serde_json::Value,
+    ) -> PermissionDecision {
+        self.request_external_permission(tool_name, input).await
+    }
 }
 
 /// Connection-level factory (§C1): holds the transport singleton and mints many

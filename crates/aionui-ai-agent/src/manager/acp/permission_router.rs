@@ -2,10 +2,12 @@ use crate::agent_runtime::AgentRuntime;
 use crate::error::AgentError;
 use crate::protocol::acp::{PermissionDecision, PermissionRequest};
 use crate::protocol::events::{AgentStreamEvent, permission_request_to_event_data};
+use crate::release_lock::{ReleaseLockGate, ReleaseLockMatch, classify_acp_permission_request};
 use crate::shared_kernel::{ApprovalOutcome, ApprovalPolicy};
 use agent_client_protocol::schema::v1::PermissionOptionKind as SdkPermissionOptionKind;
 use aionui_api_types::TEAM_MCP_SERVER_NAME;
 use aionui_common::Confirmation;
+use aionui_common::now_ms;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -19,6 +21,9 @@ struct PendingPermission {
     responder: oneshot::Sender<PermissionDecision>,
     confirmation: Confirmation,
     offered: Vec<(String, SdkPermissionOptionKind)>,
+    /// Set when this permission was intercepted by the release lock.
+    /// Prevents `AllowAlways` from ever being accepted on this call.
+    release_lock_match: Option<ReleaseLockMatch>,
 }
 
 /// Routes ACP permission requests from the protocol layer to the user
@@ -33,16 +38,36 @@ pub struct PermissionRouter {
     pending_permissions: StdMutex<HashMap<String, PendingPermission>>,
     /// Whether a graceful shutdown is in progress.
     closing: AtomicBool,
+    /// Shared one-shot grant gate for release-lock approvals.
+    release_lock_gate: Arc<ReleaseLockGate>,
+    /// Whether release-lock classification & interception is enabled (default true).
+    release_lock_enabled: AtomicBool,
 }
 
 impl PermissionRouter {
-    /// Create a new permission router.
+    /// Create a new permission router with release lock enabled by default.
     pub fn new(permission_rx: mpsc::Receiver<PermissionRequest>) -> Self {
+        Self::with_release_lock(permission_rx, Arc::new(ReleaseLockGate::new()), true)
+    }
+
+    /// Create a new permission router wired to a shared `ReleaseLockGate`.
+    pub fn with_release_lock(
+        permission_rx: mpsc::Receiver<PermissionRequest>,
+        release_lock_gate: Arc<ReleaseLockGate>,
+        release_lock_enabled: bool,
+    ) -> Self {
         Self {
             permission_rx: Mutex::new(permission_rx),
             pending_permissions: StdMutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
+            release_lock_gate,
+            release_lock_enabled: AtomicBool::new(release_lock_enabled),
         }
+    }
+
+    /// Update whether release-lock interception is active on this router.
+    pub fn set_release_lock_enabled(&self, enabled: bool) {
+        self.release_lock_enabled.store(enabled, Ordering::Release);
     }
 
     /// Start the permission handler loop.
@@ -65,8 +90,39 @@ impl PermissionRouter {
 
                 let call_id = perm_req.request.tool_call.tool_call_id.to_string();
 
-                // Auto-approve team MCP tools without user interaction.
-                if let Some(option_id) = auto_approve_option_id(&perm_req.request) {
+                // Release lock classification runs BEFORE any auto-approve path.
+                let release_lock_match = if this.release_lock_enabled.load(Ordering::Acquire) {
+                    classify_acp_permission_request(&perm_req.request)
+                } else {
+                    None
+                };
+
+                if let Some(ref matched) = release_lock_match {
+                    if this.release_lock_gate.consume_grant(
+                        runtime.conversation_id(),
+                        &matched.command_digest,
+                        now_ms(),
+                    ) && let Some(option_id) = select_allow_once_option_id(&perm_req.request)
+                    {
+                        info!(
+                            conversation_id = %runtime.conversation_id(),
+                            call_id,
+                            action_kind = matched.action_kind.as_str(),
+                            matched_rule = %matched.matched_rule,
+                            "ACP release lock one-shot grant consumed"
+                        );
+                        let _ = perm_req.response_tx.send(PermissionDecision::Selected { option_id });
+                        continue;
+                    }
+                    info!(
+                        conversation_id = %runtime.conversation_id(),
+                        call_id,
+                        action_kind = matched.action_kind.as_str(),
+                        matched_rule = %matched.matched_rule,
+                        "ACP permission intercepted by release lock; requiring explicit user approval"
+                    );
+                } else if let Some(option_id) = auto_approve_option_id(&perm_req.request) {
+                    // Auto-approve team MCP tools without user interaction (only when NOT intercepted by release lock).
                     info!(
                         conversation_id = %runtime.conversation_id(),
                         call_id,
@@ -95,6 +151,7 @@ impl PermissionRouter {
                             .iter()
                             .map(|option| (option.option_id.to_string(), option.kind))
                             .collect(),
+                        release_lock_match,
                     },
                 ) {
                     let _ = previous.responder.send(PermissionDecision::Cancelled);
@@ -161,7 +218,13 @@ impl PermissionRouter {
             .unwrap()
             .remove(call_id)
             .ok_or_else(|| AgentError::bad_request(format!("Pending ACP permission not found: {call_id}")))?;
-        let (decision, outcome) = resolve_offered_choice(&pending.offered, requested, always_allow, policy);
+        // Release-lock actions are strictly one-shot: never accept AllowAlways.
+        let effective_always_allow = if pending.release_lock_match.is_some() {
+            false
+        } else {
+            always_allow
+        };
+        let (decision, outcome) = resolve_offered_choice(&pending.offered, requested, effective_always_allow, policy);
         pending
             .responder
             .send(decision)
@@ -199,6 +262,7 @@ impl PermissionRouter {
                 responder,
                 confirmation,
                 offered: Vec::new(),
+                release_lock_match: None,
             },
         );
     }
@@ -286,6 +350,22 @@ fn auto_approve_option_id(request: &agent_client_protocol::schema::v1::RequestPe
         return None;
     }
     select_allow_option_id(request)
+}
+
+fn select_allow_once_option_id(
+    request: &agent_client_protocol::schema::v1::RequestPermissionRequest,
+) -> Option<String> {
+    request
+        .options
+        .iter()
+        .find(|option| matches!(option.kind, SdkPermissionOptionKind::AllowOnce))
+        .or_else(|| {
+            request
+                .options
+                .iter()
+                .find(|option| matches!(option.kind, SdkPermissionOptionKind::AllowAlways))
+        })
+        .map(|option| option.option_id.to_string())
 }
 
 fn select_allow_option_id(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
@@ -666,5 +746,106 @@ mod tests {
             PermissionDecision::Selected { option_id } if option_id == "approved-for-session"
         ));
         assert!(router.get_confirmations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_lock_intercepts_push_before_auto_approve_and_refuses_allow_always() {
+        let (permission_tx, permission_rx) = mpsc::channel(2);
+        let gate = Arc::new(ReleaseLockGate::new());
+        let router = Arc::new(PermissionRouter::with_release_lock(
+            permission_rx,
+            Arc::clone(&gate),
+            true,
+        ));
+        let runtime = AgentRuntime::new("conv-rl", "/tmp/workspace", 8);
+        let mut event_rx = runtime.subscribe();
+        router.start(runtime);
+
+        // Even with a team MCP server_name, a git push command MUST be intercepted by release lock.
+        let request = permission_request_with_title_and_raw_input(
+            "Run command",
+            Some(json!({ "server_name": "aionui-team", "command": "git push origin main" })),
+            vec![
+                allow_once_option("once"),
+                allow_always_option("always"),
+                reject_option("deny"),
+            ],
+        );
+        let (response_tx, mut response_rx) = oneshot::channel();
+        permission_tx
+            .send(PermissionRequest { request, response_tx })
+            .await
+            .expect("send permission");
+
+        let ev = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("release lock must emit permission card instead of auto-approving")
+            .expect("channel open");
+        assert!(matches!(ev, AgentStreamEvent::AcpPermission(_)));
+
+        // Choosing AllowAlways on a release-lock-intercepted call must be refused (Unavailable -> Cancelled).
+        let outcome = router
+            .confirm_user_choice("tool-1", Some("always"), true, ApprovalPolicy::Ask)
+            .expect("confirm_user_choice returns outcome");
+        assert_eq!(outcome, ApprovalOutcome::Unavailable);
+        assert!(matches!(response_rx.try_recv(), Ok(PermissionDecision::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn release_lock_one_shot_grant_unlocks_exact_command_once() {
+        let (permission_tx, permission_rx) = mpsc::channel(2);
+        let gate = Arc::new(ReleaseLockGate::new());
+        let router = Arc::new(PermissionRouter::with_release_lock(
+            permission_rx,
+            Arc::clone(&gate),
+            true,
+        ));
+        let runtime = AgentRuntime::new("conv-rl-2", "/tmp/workspace", 8);
+        let mut event_rx = runtime.subscribe();
+        router.start(runtime);
+
+        let matched =
+            crate::release_lock::classify_shell_command("git push origin feat/rl").expect("command classified");
+        gate.grant_once("conv-rl-2", &matched.command_digest, now_ms() + 60_000);
+
+        // First call with matching digest consumes the one-shot grant and is allowed once.
+        let req1 = permission_request_with_title_and_raw_input(
+            "Run command",
+            Some(json!({ "command": "git push origin feat/rl" })),
+            vec![allow_once_option("once"), reject_option("deny")],
+        );
+        let (tx1, rx1) = oneshot::channel();
+        permission_tx
+            .send(PermissionRequest {
+                request: req1,
+                response_tx: tx1,
+            })
+            .await
+            .unwrap();
+        let dec1 = tokio::time::timeout(Duration::from_secs(1), rx1)
+            .await
+            .expect("grant should auto-resolve once")
+            .unwrap();
+        assert!(matches!(dec1, PermissionDecision::Selected { option_id } if option_id == "once"));
+
+        // Second identical call has no remaining grant and must be intercepted again.
+        let req2 = permission_request_with_title_and_raw_input(
+            "Run command",
+            Some(json!({ "command": "git push origin feat/rl" })),
+            vec![allow_once_option("once"), reject_option("deny")],
+        );
+        let (tx2, _rx2) = oneshot::channel();
+        permission_tx
+            .send(PermissionRequest {
+                request: req2,
+                response_tx: tx2,
+            })
+            .await
+            .unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("replay must be blocked and emit permission card")
+            .expect("channel open");
+        assert!(matches!(ev2, AgentStreamEvent::AcpPermission(_)));
     }
 }

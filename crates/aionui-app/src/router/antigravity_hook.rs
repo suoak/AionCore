@@ -13,8 +13,12 @@ use std::sync::Arc;
 
 use aionui_ai_agent::agent_task::AgentInstance;
 use aionui_ai_agent::antigravity_hook::HookTokenRegistry;
+use aionui_ai_agent::release_lock::classify_tool_action;
 use aionui_ai_agent::task_manager::IWorkerTaskManager;
-use aionui_api_types::{AntigravityHookConfig, AntigravityHookInput, AntigravityHookOutput};
+use aionui_api_types::{AntigravityHookConfig, AntigravityHookInput, AntigravityHookOutput, ReleaseLockDecision};
+use aionui_common::now_ms;
+use aionui_conversation::release_lock::ReleaseLockBlockParams;
+use aionui_conversation::service::ConversationService;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
@@ -25,6 +29,7 @@ use axum::routing::post;
 pub struct AntigravityHookRouterState {
     pub task_manager: Arc<dyn IWorkerTaskManager>,
     pub tokens: Arc<HookTokenRegistry>,
+    pub conversation_service: Option<Arc<ConversationService>>,
 }
 
 pub fn antigravity_hook_routes(state: AntigravityHookRouterState) -> Router {
@@ -71,6 +76,98 @@ async fn handle_hook(
         ));
     };
 
+    // Release lock classification runs BEFORE any full-auto pass-through.
+    let release_lock_enabled = match &state.conversation_service {
+        Some(svc) => svc.is_release_lock_enabled().await,
+        None => true,
+    };
+    let release_lock_match = if release_lock_enabled {
+        classify_tool_action(Some(&tool_name), Some(&input.tool_call.args))
+    } else {
+        None
+    };
+
+    if let Some(ref matched) = release_lock_match {
+        // Check if an approved one-shot release-lock grant exists for this exact command digest.
+        if let Some(svc) = &state.conversation_service
+            && svc
+                .release_lock_gate()
+                .consume_grant(&conversation_id, &matched.command_digest, now_ms())
+        {
+            tracing::info!(
+                conversation_id = %conversation_id,
+                tool = %tool_name,
+                action_kind = matched.action_kind.as_str(),
+                matched_rule = %matched.matched_rule,
+                "antigravity hook: release lock one-shot grant consumed"
+            );
+            return Json(AntigravityHookOutput::allow(
+                "approved via WorkMate release lock one-shot grant",
+            ));
+        }
+
+        // Persist the interception event (and task-bound approval request if applicable).
+        let recorded = if let Some(svc) = &state.conversation_service {
+            if let Some((user_id, task_session_id)) = svc.release_lock_conversation_context(&conversation_id).await {
+                match svc
+                    .record_release_lock_block(&ReleaseLockBlockParams {
+                        user_id: &user_id,
+                        conversation_id: &conversation_id,
+                        task_session_id: task_session_id.as_deref(),
+                        team_id: None,
+                        backend: "antigravity",
+                        matched,
+                        user_message_id: None,
+                    })
+                    .await
+                {
+                    Ok((event_id, _)) => Some((user_id, event_id)),
+                    Err(err) => {
+                        tracing::warn!(error = %err, conversation_id = %conversation_id, "antigravity hook: failed to record release lock block");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        tracing::info!(
+            conversation_id = %conversation_id,
+            tool = %tool_name,
+            action_kind = matched.action_kind.as_str(),
+            matched_rule = %matched.matched_rule,
+            "antigravity hook: intercepted by release lock; forcing interactive approval"
+        );
+
+        // Force interactive prompt even when Antigravity is in full-auto mode.
+        let decision = task
+            .request_external_permission_forced(tool_name.clone(), input.tool_call.args.clone())
+            .await;
+
+        let approved = matches!(
+            decision,
+            aionui_session::PermissionDecision::Approved | aionui_session::PermissionDecision::AllowAlways
+        );
+        if let (Some(svc), Some((user_id, event_id))) = (&state.conversation_service, recorded) {
+            let final_decision = if approved {
+                ReleaseLockDecision::AllowedByUser
+            } else {
+                ReleaseLockDecision::Denied
+            };
+            svc.resolve_release_lock_event(&user_id, &event_id, &conversation_id, final_decision)
+                .await;
+        }
+
+        return Json(if approved {
+            AntigravityHookOutput::allow("approved once in WorkMate release lock")
+        } else {
+            AntigravityHookOutput::deny("blocked by WorkMate release lock")
+        });
+    }
+
     // Blocks until the user answers, the turn ends, or the session is torn
     // down; every one of those paths resolves the request rather than leaving
     // the hook (and agy's tool call) hanging.
@@ -113,6 +210,7 @@ mod tests {
             AntigravityHookRouterState {
                 task_manager: Arc::new(WorkerTaskManagerImpl::new(factory)),
                 tokens: Arc::clone(&tokens),
+                conversation_service: None,
             },
             tokens,
         )

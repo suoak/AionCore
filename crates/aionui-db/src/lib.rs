@@ -55,9 +55,11 @@ pub use models::{
 pub use models::{AiProviderAccount, AiProviderAccountPolicy, AiProviderAccountSelection};
 pub use repository::ILocalKbRepository;
 pub use repository::IProviderAccountRepository;
+pub use repository::IReleaseLockRepository;
 pub use repository::SqliteAuditEventRepository;
 pub use repository::SqliteLocalKbRepository;
 pub use repository::SqliteProviderAccountRepository;
+pub use repository::SqliteReleaseLockRepository;
 pub use repository::SqliteUserDeviceRepository;
 pub use repository::approval_request::{ApprovalRequestRow, NewApprovalRequest, RemoteApproverRow};
 pub use repository::audit_event::{
@@ -75,6 +77,7 @@ pub use repository::cron::{
     ClaimCronRunParams, CronRunClaimResult, FinishCronRunParams, RecoverableCronRun, UpdateCronJobParams,
 };
 pub use repository::delegation::{DelegationRow, NewDelegation};
+pub use repository::diagnostics_sanitizer::sanitize_credential_text;
 pub use repository::governance::{
     AgentRunPermissionRow, IGovernanceRepository, PolicyRow, SqliteGovernanceRepository, UserRoleRow,
 };
@@ -82,6 +85,7 @@ pub use repository::mcp_server::{CreateMcpServerParams, UpdateMcpServerParams};
 pub use repository::oauth_token::UpsertOAuthTokenParams;
 pub use repository::provider::{CreateProviderParams, UpdateProviderParams};
 pub use repository::provider_account::CreateProviderAccountParams;
+pub use repository::release_lock::{NewReleaseLockEvent, ReleaseLockEventRow};
 pub use repository::remote_agent::{CreateRemoteAgentParams, UpdateRemoteAgentParams};
 pub use repository::skill::{CreateSkillImportRecordParams, UpsertSkillParams, UpsertSkillRegistryInstallParams};
 pub use repository::skill_source::{

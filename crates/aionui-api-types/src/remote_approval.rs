@@ -22,6 +22,7 @@ pub enum ApprovalRequestKind {
     Plan,
     Goal,
     Adopt,
+    Release,
 }
 
 impl ApprovalRequestKind {
@@ -30,6 +31,7 @@ impl ApprovalRequestKind {
             Self::Plan => "plan",
             Self::Goal => "goal",
             Self::Adopt => "adopt",
+            Self::Release => "release",
         }
     }
 
@@ -38,6 +40,7 @@ impl ApprovalRequestKind {
             "plan" => Self::Plan,
             "goal" => Self::Goal,
             "adopt" => Self::Adopt,
+            "release" => Self::Release,
             _ => return None,
         })
     }
@@ -74,6 +77,8 @@ pub struct ApprovalRequestResponse {
     pub status: ApprovalRequestStatus,
     /// What the approver must echo back.
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
