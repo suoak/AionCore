@@ -16482,3 +16482,65 @@ async fn on_demand_provision_creates_once_and_reports_conflicts_and_non_git() {
         Err(ConversationError::NotFoundReason { .. })
     ));
 }
+
+#[tokio::test]
+async fn reads_expose_repo_path_and_stored_worktree_mode() {
+    use aionui_api_types::TaskWorktreeMode;
+
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let service = board_service(&db);
+
+    let cases = [
+        (
+            json!({ "assistant_id": "a", "repo_path": "/repo/app" }),
+            Some("/repo/app"),
+            TaskWorktreeMode::Eager,
+        ),
+        (
+            json!({ "assistant_id": "a", "repo_path": "/repo/app", "worktree_mode": "eager" }),
+            Some("/repo/app"),
+            TaskWorktreeMode::Eager,
+        ),
+        (
+            json!({ "assistant_id": "a", "repo_path": "/repo/app", "worktree_mode": "on_demand" }),
+            Some("/repo/app"),
+            TaskWorktreeMode::OnDemand,
+        ),
+        (
+            json!({ "assistant_id": "a", "prompt": { "text": "y" }, "repo_path": "/repo/app", "worktree_mode": "none" }),
+            Some("/repo/app"),
+            TaskWorktreeMode::None,
+        ),
+        (json!({ "assistant_id": "a" }), None, TaskWorktreeMode::Eager),
+    ];
+    for (flow, repo_path, mode) in cases {
+        let created = service
+            .create_task_session("user_1", flow_request(flow.clone()))
+            .await
+            .unwrap();
+        // The create response already reports the stored values.
+        assert_eq!(created.repo_path.as_deref(), repo_path, "{flow}");
+        assert_eq!(created.worktree_mode, Some(mode), "{flow}");
+
+        let read = service.get_task_session("user_1", &created.id).await.unwrap();
+        assert_eq!(read.repo_path.as_deref(), repo_path, "{flow}");
+        assert_eq!(read.worktree_mode, Some(mode), "{flow}");
+        let wire = serde_json::to_value(&read).unwrap();
+        assert_eq!(wire["worktree_mode"], mode.as_str(), "{flow}");
+        match repo_path {
+            Some(path) => assert_eq!(wire["repo_path"], path, "{flow}"),
+            None => assert!(wire.get("repo_path").is_none(), "{wire}"),
+        }
+
+        let listed = service.list_task_sessions("user_1", None).await.unwrap();
+        let listed = listed.iter().find(|task| task.id == created.id).unwrap();
+        assert_eq!(listed.worktree_mode, Some(mode), "{flow}");
+
+        let item = board_entry(&service, &created.id).await;
+        assert_eq!(item.repo_path.as_deref(), repo_path, "{flow}");
+        assert_eq!(item.worktree_mode, Some(mode), "{flow}");
+        let wire = serde_json::to_value(&item).unwrap();
+        assert_eq!(wire["worktree_mode"], mode.as_str(), "{flow}");
+    }
+}

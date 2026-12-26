@@ -214,6 +214,14 @@ pub struct TaskSessionResponse {
     /// Per-attempt execution timeout; absent = no timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_timeout_ms: Option<i64>,
+    /// Absolute repo / project folder stored with the task (task flow).
+    /// Omitted when the task has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+    /// Stored worktree timing (`eager` when none was requested). Omitted only
+    /// when the stored task flow could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_mode: Option<TaskWorktreeMode>,
 }
 
 fn default_retry_max_attempts() -> i64 {

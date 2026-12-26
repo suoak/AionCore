@@ -291,3 +291,69 @@ async fn worktree_provisioned_before_start_is_used_by_the_run() {
     let extra = fx.conversation_extra(&task).await.expect("conversation bound");
     assert_eq!(extra["worktree_id"], wt.as_str(), "{extra}");
 }
+
+#[tokio::test]
+async fn reads_return_repo_path_and_worktree_mode_before_start() {
+    let fx = setup().await;
+    let repo = fx.root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    let mut ids = Vec::new();
+    for (requested, expected) in [
+        (None, "eager"),
+        (Some("eager"), "eager"),
+        (Some("on_demand"), "on_demand"),
+        (Some("none"), "none"),
+    ] {
+        let task = fx.create_task(&repo, requested).await;
+        // Unstarted task: GET /api/task-sessions/{id}.
+        let (status, got) = fx.get(&format!("/api/task-sessions/{task}")).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["data"]["repo_path"], repo_str.as_str(), "{requested:?}: {got}");
+        assert_eq!(got["data"]["worktree_mode"], expected, "{requested:?}: {got}");
+        ids.push((task, expected));
+    }
+
+    // Task without a repo_path: repo_path omitted, mode still reported.
+    let (status, created) = fx
+        .call(
+            "POST",
+            "/api/task-sessions",
+            json!({
+                "title": "No repo",
+                "mode": "agent",
+                "objective": "Do it",
+                "status": "ready",
+                "agent_type": "2d23ff1c",
+                "assistant_id": ASSISTANT,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let no_repo = created["data"]["id"].as_str().unwrap().to_owned();
+    let (_, got) = fx.get(&format!("/api/task-sessions/{no_repo}")).await;
+    assert!(got["data"].get("repo_path").is_none(), "{got}");
+    assert_eq!(got["data"]["worktree_mode"], "eager", "{got}");
+
+    // Board list items carry the same fields.
+    let (status, board) = fx.get("/api/task-sessions/board").await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    let items: Vec<&Value> = board["data"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|column| column["items"].as_array().unwrap().iter())
+        .collect();
+    for (task, expected) in &ids {
+        let item = items
+            .iter()
+            .find(|item| item["id"] == task.as_str())
+            .unwrap_or_else(|| panic!("board item {task} missing: {board}"));
+        assert_eq!(item["repo_path"], repo_str.as_str(), "{item}");
+        assert_eq!(item["worktree_mode"], *expected, "{item}");
+    }
+    let item = items.iter().find(|item| item["id"] == no_repo.as_str()).unwrap();
+    assert!(item.get("repo_path").is_none(), "{item}");
+    assert_eq!(item["worktree_mode"], "eager", "{item}");
+}

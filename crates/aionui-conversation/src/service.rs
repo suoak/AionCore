@@ -172,6 +172,8 @@ fn task_session_response(row: TaskSessionRow) -> Result<TaskSessionResponse, Con
         updated_at: row.updated_at,
         retry_max_attempts: row.retry_max_attempts,
         retry_timeout_ms: row.retry_timeout_ms,
+        repo_path: None,
+        worktree_mode: None,
     })
 }
 
@@ -996,7 +998,10 @@ impl ConversationService {
         row: TaskSessionRow,
     ) -> Result<TaskSessionResponse, ConversationError> {
         let conversation_id = row.conversation_id.clone();
+        let task_session_id = row.id.clone();
         let mut response = task_session_response(row)?;
+        self.attach_task_flow_fields(user_id, &task_session_id, &mut response)
+            .await;
         let Some(conversation_id) = conversation_id else {
             return Ok(response);
         };
@@ -1220,6 +1225,25 @@ impl ConversationService {
 
     pub(crate) fn board_squad_run_port(&self) -> Option<Arc<dyn crate::board::BoardSquadRunPort>> {
         self.board_squad_run.read().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Fills `repo_path` and `worktree_mode` from the persisted task flow, so
+    /// clients can tell an unstarted `on_demand` task from a `none` one.
+    /// Best effort: a read failure leaves both fields omitted.
+    async fn attach_task_flow_fields(&self, user_id: &str, id: &str, response: &mut TaskSessionResponse) {
+        let Ok(repo) = self.task_board_repo() else {
+            return;
+        };
+        match repo.get_task_flow(user_id, id).await {
+            Ok(Some(flow)) => {
+                response.repo_path = flow.repo_path.filter(|path| !path.trim().is_empty());
+                response.worktree_mode = Some(crate::task_flow::stored_worktree_mode(flow.prompt_json.as_deref()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(task_session_id = %id, %error, "failed to read task flow for the task session response");
+            }
+        }
     }
 
     pub(crate) fn task_board_repo(&self) -> Result<Arc<dyn aionui_db::ITaskBoardRepository>, ConversationError> {
