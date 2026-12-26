@@ -215,4 +215,8 @@ pub trait ITaskBoardRepository: Send + Sync {
         body: &str,
         edited_at: TimestampMs,
     ) -> Result<TaskCommentRow, DbError>;
+    /// Batch 4 PR-10: the user's own recent writing used as tone samples for
+    /// reply drafts: `(task comment bodies, user chat message contents)`.
+    /// Strictly limited to `user_id`; only text the user wrote themselves.
+    async fn list_user_tone_samples(&self, user_id: &str, limit: i64) -> Result<(Vec<String>, Vec<String>), DbError>;
 }

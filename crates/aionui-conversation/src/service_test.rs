@@ -16283,3 +16283,176 @@ async fn c8_issue_comment_posts_only_the_confirmed_text_once() {
     ));
     assert_eq!(port.posts.lock().unwrap().len(), 1);
 }
+
+// ---- Batch 4 PR-10: copy-only reply drafts ----
+
+fn reply_draft_req(body: &str) -> aionui_api_types::CreateCopyOnlyReplyDraftRequest {
+    serde_json::from_value(json!({ "body": body, "channel": "email" })).unwrap()
+}
+
+#[tokio::test]
+async fn pr10_reply_drafts_crud_is_owner_scoped_and_copy_only() {
+    use aionui_api_types::ReplyDraftChannel;
+
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    seed_test_user(db.pool(), "user_2").await;
+    let service = board_service(&db);
+    let id = startable_task(&service, json!({})).await;
+    sqlx::query("UPDATE task_sessions SET delivery_json = ? WHERE id = ?")
+        .bind(r#"{"pull_request":{"url":"https://github.com/o/r/pull/1"}}"#)
+        .bind(&id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    assert!(
+        service
+            .list_reply_drafts("user_1", &id)
+            .await
+            .unwrap()
+            .drafts
+            .is_empty()
+    );
+
+    let first = service
+        .create_reply_draft("user_1", &id, reply_draft_req("  Fixed in #1!  "))
+        .await
+        .unwrap();
+    assert!(first.copy_only);
+    assert_eq!(first.channel, ReplyDraftChannel::Email);
+    assert_eq!(first.body, "Fixed in #1!", "no samples: body kept");
+    assert!(!first.tone_matched);
+    assert_eq!(first.tone_note.as_deref(), Some("未按语气改写"));
+    assert!(first.voice_source.is_none());
+
+    let mut edited = reply_draft_req("My own words!");
+    edited.edited = true;
+    let second = service.create_reply_draft("user_1", &id, edited).await.unwrap();
+    assert!(second.edited);
+    assert_eq!(second.body, "My own words!");
+
+    let list = service.list_reply_drafts("user_1", &id).await.unwrap().drafts;
+    assert_eq!(
+        list.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        vec![first.id.as_str(), second.id.as_str()]
+    );
+    assert!(list.iter().all(|d| d.copy_only));
+
+    // Other keys of delivery_json survive.
+    let raw: String = sqlx::query_scalar("SELECT delivery_json FROM task_sessions WHERE id = ?")
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(stored["pull_request"]["url"], "https://github.com/o/r/pull/1");
+    assert_eq!(stored["reply_draft"]["id"], second.id.as_str());
+    assert_eq!(stored["reply_draft"]["copy_only"], true);
+
+    // Owner isolation.
+    for err in [
+        service.list_reply_drafts("user_2", &id).await.err(),
+        service
+            .create_reply_draft("user_2", &id, reply_draft_req("x"))
+            .await
+            .err(),
+        service.delete_reply_draft("user_2", &id, &first.id).await.err(),
+        service.list_reply_drafts("user_1", "missing").await.err(),
+    ] {
+        assert!(
+            matches!(
+                err,
+                Some(ConversationError::NotFoundReason { .. } | ConversationError::NotFound { .. })
+            ),
+            "{err:?}"
+        );
+    }
+
+    // Validation.
+    assert!(matches!(
+        service.create_reply_draft("user_1", &id, reply_draft_req("   ")).await,
+        Err(ConversationError::BadRequest { .. })
+    ));
+    let mut send = reply_draft_req("send me");
+    send.copy_only = Some(false);
+    assert!(matches!(
+        service.create_reply_draft("user_1", &id, send).await,
+        Err(ConversationError::BadRequest { .. })
+    ));
+    assert_eq!(service.list_reply_drafts("user_1", &id).await.unwrap().drafts.len(), 2);
+
+    // Delete.
+    assert!(matches!(
+        service.delete_reply_draft("user_1", &id, "rd_missing").await,
+        Err(ConversationError::NotFoundReason { .. })
+    ));
+    let removed = service.delete_reply_draft("user_1", &id, &first.id).await.unwrap();
+    assert_eq!(removed.id, first.id);
+    let left = service.list_reply_drafts("user_1", &id).await.unwrap().drafts;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, second.id);
+    service.delete_reply_draft("user_1", &id, &second.id).await.unwrap();
+    assert!(
+        service
+            .list_reply_drafts("user_1", &id)
+            .await
+            .unwrap()
+            .drafts
+            .is_empty()
+    );
+    let raw: String = sqlx::query_scalar("SELECT delivery_json FROM task_sessions WHERE id = ?")
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(stored.get("reply_draft").is_none());
+    assert!(stored.get("pull_request").is_some());
+}
+
+#[tokio::test]
+async fn pr10_tone_samples_never_cross_users_and_edits_are_kept() {
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    seed_test_user(db.pool(), "user_2").await;
+    let service = board_service(&db);
+    let mine = startable_task(&service, json!({})).await;
+    let theirs = service
+        .create_task_session("user_2", flow_request(json!({})))
+        .await
+        .unwrap()
+        .id;
+
+    // Another user's comments do not count as samples for user_1.
+    for text in ["好的", "收到", "明天给你"] {
+        service.create_task_comment("user_2", &theirs, text).await.unwrap();
+    }
+    let draft = service
+        .create_reply_draft("user_1", &mine, reply_draft_req("Done!"))
+        .await
+        .unwrap();
+    assert!(!draft.tone_matched);
+    assert_eq!(draft.body, "Done!");
+
+    for text in ["好的", "收到", "明天给你"] {
+        service.create_task_comment("user_1", &mine, text).await.unwrap();
+    }
+    let draft = service
+        .create_reply_draft("user_1", &mine, reply_draft_req("Done! 🎉"))
+        .await
+        .unwrap();
+    assert!(draft.tone_matched);
+    assert!(draft.tone_note.is_none());
+    assert_eq!(
+        draft.voice_source.as_deref(),
+        Some("user_history:comments=3,messages=0")
+    );
+    assert_eq!(draft.body, "Done.");
+
+    let mut edited = reply_draft_req("Done! 🎉");
+    edited.edited = true;
+    let kept = service.create_reply_draft("user_1", &mine, edited).await.unwrap();
+    assert_eq!(kept.body, "Done! 🎉", "user edits are never rewritten");
+    assert!(!kept.tone_matched);
+}
