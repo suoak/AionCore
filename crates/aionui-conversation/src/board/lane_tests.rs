@@ -95,3 +95,22 @@ fn plan_summary_ignores_non_plans_and_truncates_long_steps() {
     assert_eq!(current.chars().count(), PLAN_STEP_MAX_CHARS + 1);
     assert!(current.ends_with('…'));
 }
+
+#[test]
+fn needs_you_reason_serializes_decision_gate_and_preserves_existing_values() {
+    let cases = [
+        (TaskNeedsYouReason::PlanApproval, "\"plan_approval\""),
+        (TaskNeedsYouReason::DecisionGate, "\"decision_gate\""),
+        (TaskNeedsYouReason::ToolPermission, "\"tool_permission\""),
+        (TaskNeedsYouReason::Review, "\"review\""),
+        (TaskNeedsYouReason::Failed, "\"failed\""),
+        (TaskNeedsYouReason::MergeConflict, "\"merge_conflict\""),
+        (TaskNeedsYouReason::Input, "\"input\""),
+    ];
+    for (variant, expected_json) in cases {
+        let encoded = serde_json::to_string(&variant).unwrap();
+        assert_eq!(encoded, expected_json);
+        let decoded: TaskNeedsYouReason = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
+}

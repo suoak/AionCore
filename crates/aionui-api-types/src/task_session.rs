@@ -214,6 +214,137 @@ pub struct TaskSessionResponse {
     /// Per-attempt execution timeout; absent = no timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_timeout_ms: Option<i64>,
+    /// Batch 3 PR-7: persisted results summary attached on `GET /api/task-sessions/{id}`.
+    /// Omitted on list/create/update paths when not populated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<TaskResultsSummary>,
+    /// Batch 3 PR-7: honest runtime steering capabilities for the bound conversation.
+    /// Omitted when no conversation is bound or on non-detail paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_capabilities: Option<crate::ConversationSteeringCapabilities>,
+}
+
+/// Changed file recorded in persisted task run evidence (`kind = "file"` / `"diff"`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskChangedFileSummary {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_lines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_lines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_evidence_id: Option<String>,
+}
+
+/// Persisted deliverable or artifact entry for a task session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskDeliverableSummary {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    pub updated_at: i64,
+}
+
+/// Aggregated verification status derived from persisted task acceptance criteria.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskVerificationStatus {
+    Pending,
+    Partial,
+    Passed,
+    Failed,
+}
+
+/// Persisted verification summary derived from task acceptance criteria.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskVerificationSummary {
+    pub status: TaskVerificationStatus,
+    pub passed: u32,
+    pub failed: u32,
+    pub pending: u32,
+    pub needs_verification: u32,
+    pub total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<i64>,
+}
+
+/// Persisted or eligible draft associated with a task (e.g. GitHub Issue comment draft or reply draft).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskDraftSummary {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posted_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+/// Aggregated results summary for `GET /api/task-sessions/{id}`.
+/// Every field is populated strictly from persisted DB/review/delivery records.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskResultsSummary {
+    #[serde(default)]
+    pub changed_files: Vec<TaskChangedFileSummary>,
+    #[serde(default)]
+    pub deliverables: Vec<TaskDeliverableSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<TaskVerificationSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<serde_json::Value>,
+    #[serde(default)]
+    pub drafts: Vec<TaskDraftSummary>,
+}
+
+impl TaskResultsSummary {
+    pub fn is_empty(&self) -> bool {
+        self.changed_files.is_empty()
+            && self.deliverables.is_empty()
+            && self.verification.is_none()
+            && self.delivery.is_none()
+            && self.drafts.is_empty()
+    }
+
+    /// Lightweight summary for board cards; returns `None` when no results exist.
+    pub fn board_summary(&self) -> Option<TaskBoardResultsSummary> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(TaskBoardResultsSummary {
+            has_results: true,
+            changed_files_count: u32::try_from(self.changed_files.len()).unwrap_or(u32::MAX),
+            deliverables_count: u32::try_from(self.deliverables.len()).unwrap_or(u32::MAX),
+            verification_status: self.verification.as_ref().map(|v| v.status),
+            has_delivery: self.delivery.is_some(),
+            drafts_count: u32::try_from(self.drafts.len()).unwrap_or(u32::MAX),
+        })
+    }
+}
+
+/// Lightweight results counts/flags for board items (`GET /api/task-sessions/board`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskBoardResultsSummary {
+    pub has_results: bool,
+    pub changed_files_count: u32,
+    pub deliverables_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<TaskVerificationStatus>,
+    pub has_delivery: bool,
+    pub drafts_count: u32,
 }
 
 fn default_retry_max_attempts() -> i64 {
