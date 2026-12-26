@@ -21,7 +21,7 @@ use aionui_api_types::{
 };
 use aionui_api_types::{
     ConversationCapabilities, ConversationInputMode, ConversationInputReceipt, ConversationInputResponse,
-    ConversationInputStatus, SendMessageRequest, WebSocketMessage,
+    ConversationInputStatus, ConversationSteeringCapabilities, SendMessageRequest, WebSocketMessage,
 };
 use aionui_common::{AgentKillReason, ErrorChain, now_ms};
 use aionui_db::models::{ConversationInputRow, UpsertConversationCapabilitySnapshotParams};
@@ -846,12 +846,18 @@ impl ConversationService {
         let tool_surface = active_task
             .as_ref()
             .and_then(aionui_ai_agent::AgentInstance::tool_surface);
+        let followup = true;
+        let steer = active_task
+            .as_ref()
+            .is_some_and(aionui_ai_agent::AgentInstance::supports_steer);
+        let inject = row.r#type == "aionrs";
         let mut capabilities = ConversationCapabilities {
-            followup: true,
-            steer: active_task
-                .as_ref()
-                .is_some_and(aionui_ai_agent::AgentInstance::supports_steer),
-            inject: row.r#type == "aionrs",
+            followup,
+            steer,
+            inject,
+            steering: Some(ConversationSteeringCapabilities::from_input_flags(
+                followup, steer, inject,
+            )),
             tool_enforcement: effective_tool_enforcement(&row.r#type, tool_surface.as_ref()),
             tool_surface,
             revision: None,
@@ -876,6 +882,13 @@ impl ConversationService {
             if let Some(snapshot) = existing
                 && let Ok(mut persisted) = serde_json::from_str::<ConversationCapabilities>(&snapshot.capabilities_json)
             {
+                if persisted.steering.is_none() {
+                    persisted.steering = Some(ConversationSteeringCapabilities::from_input_flags(
+                        persisted.followup,
+                        persisted.steer,
+                        persisted.inject,
+                    ));
+                }
                 persisted.revision = u64::try_from(snapshot.revision).ok();
                 persisted.negotiated_at = Some(snapshot.negotiated_at);
                 return Ok(persisted);
@@ -1827,6 +1840,7 @@ mod tool_enforcement_tests {
             followup: true,
             steer: false,
             inject: false,
+            steering: None,
             tool_enforcement: ToolEnforcementLevel::ObserveOnly,
             tool_surface: None,
             revision: None,
@@ -1834,9 +1848,41 @@ mod tool_enforcement_tests {
         };
         let json = serde_json::to_value(&caps).unwrap();
         assert!(json.get("tool_surface").is_none());
+        assert!(json.get("steering").is_none());
         let legacy: ConversationCapabilities =
             serde_json::from_str(r#"{"followup":true,"steer":false,"inject":false,"tool_enforcement":"observe-only"}"#)
                 .unwrap();
         assert_eq!(legacy, caps);
+    }
+
+    #[test]
+    fn steering_capabilities_match_real_backend_dispatch_flags() {
+        // ACP / Antigravity / dormant without steer: queue + interrupt only, NEVER steer_while_running
+        assert_eq!(
+            ConversationSteeringCapabilities::from_input_flags(true, false, false),
+            ConversationSteeringCapabilities {
+                queue_while_running: true,
+                steer_while_running: false,
+                interrupt_then_send: true,
+            }
+        );
+        // Live Claude / Codex with Command::Steer
+        assert_eq!(
+            ConversationSteeringCapabilities::from_input_flags(true, true, false),
+            ConversationSteeringCapabilities {
+                queue_while_running: true,
+                steer_while_running: true,
+                interrupt_then_send: true,
+            }
+        );
+        // aionrs with live mid-turn injection
+        assert_eq!(
+            ConversationSteeringCapabilities::from_input_flags(true, false, true),
+            ConversationSteeringCapabilities {
+                queue_while_running: true,
+                steer_while_running: true,
+                interrupt_then_send: true,
+            }
+        );
     }
 }
