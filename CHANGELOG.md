@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.3](https://github.com/suoak/AionCore/compare/v0.6.2...v0.6.3) (2026-12-26)
+
+
+### Features
+
+* **conversation:** persist aionrs context usage for leader proactive compaction ([#343](https://github.com/suoak/AionCore/issues/343)) ([e5eb96b](https://github.com/suoak/AionCore/commit/e5eb96bb0cf7d20c3c91c75b5ccf580fa2b25cb5))
+* **team:** model-aware context window catalog and proactive compaction thresholds ([#341](https://github.com/suoak/AionCore/issues/341)) ([5306582](https://github.com/suoak/AionCore/commit/53065821bc497d36aa190a413d7646b9a529721d))
+
 ## [0.6.2](https://github.com/suoak/AionCore/compare/v0.6.1...v0.6.2) (2026-12-19)
 
 ### Behavior Changes
