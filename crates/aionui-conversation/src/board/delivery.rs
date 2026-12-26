@@ -48,7 +48,7 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 impl ConversationService {
-    pub(super) async fn delivery_object(
+    pub(in crate::board) async fn delivery_object(
         &self,
         user_id: &str,
         id: &str,
@@ -69,7 +69,7 @@ impl ConversationService {
             .unwrap_or_default())
     }
 
-    pub(super) async fn write_delivery(
+    pub(in crate::board) async fn write_delivery(
         &self,
         user_id: &str,
         id: &str,

@@ -569,6 +569,24 @@ impl ITaskBoardRepository for SqliteTaskBoardRepository {
             ))
         })
     }
+
+    async fn list_user_tone_samples(&self, user_id: &str, limit: i64) -> Result<(Vec<String>, Vec<String>), DbError> {
+        let comments: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM task_comments WHERE user_id = ? AND author_kind = 'user' AND author_id = user_id              AND kind IN ('comment', 'review_decision') ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let messages: Vec<String> = sqlx::query_scalar(
+            "SELECT m.content FROM messages m JOIN conversations c ON c.id = m.conversation_id              WHERE c.user_id = ? AND m.position = 'right' AND m.type = 'text' AND m.hidden = 0              ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((comments, messages))
+    }
 }
 
 #[cfg(test)]
