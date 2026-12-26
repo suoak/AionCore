@@ -187,6 +187,7 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         )
         .route("/api/task-sessions/{id}/execute", post(execute_approved_plan))
         .route("/api/task-sessions/{id}/start", post(start_task))
+        .route("/api/task-sessions/{id}/worktree", post(provision_task_worktree))
         .route("/api/task-sessions/{id}/issue-comment/draft", get(issue_comment_draft))
         .route("/api/task-sessions/{id}/issue-comment", post(post_issue_comment))
         .route("/api/task-sessions/{id}/follow-up", post(follow_up_task))
@@ -606,6 +607,26 @@ async fn start_task(
     Ok(Json(ApiResponse::ok(
         state.service.start_task_with(&user.id, &id, request).await?,
     )))
+}
+
+/// Create the task's isolated git worktree on demand.
+async fn provision_task_worktree(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<
+    (
+        StatusCode,
+        Json<ApiResponse<aionui_api_types::ProvisionTaskWorktreeResponse>>,
+    ),
+    ApiError,
+> {
+    let response = state
+        .service
+        .provision_task_worktree(&user.id, &id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok((StatusCode::CREATED, Json(ApiResponse::ok(response))))
 }
 
 /// 3.0 C8: a suggested comment for the task's Issue; posts nothing.

@@ -899,6 +899,8 @@ pub struct ConversationService {
     board_squad_run: Arc<RwLock<Option<Arc<dyn crate::board::BoardSquadRunPort>>>>,
     /// 3.0 C2: starts task runs (worktree fan-out or plain conversation).
     pub(crate) task_launch: Arc<RwLock<Option<Arc<dyn crate::board::start::TaskLaunchPort>>>>,
+    /// On-demand task worktree operations (composition layer).
+    pub(crate) task_worktree_port: Arc<RwLock<Option<Arc<dyn crate::board::on_demand_worktree::TaskWorktreePort>>>>,
     /// Serializes start / dequeue so the run-slot limit holds.
     pub(crate) task_start_lock: Arc<tokio::sync::Mutex<()>>,
     /// 3.0 C3: opens / updates a task's pull request.
@@ -1088,6 +1090,7 @@ impl ConversationService {
             evolution_evidence_repo: Arc::new(RwLock::new(None)),
             board_squad_run: Arc::new(RwLock::new(None)),
             task_launch: Arc::new(RwLock::new(None)),
+            task_worktree_port: Arc::new(RwLock::new(None)),
             task_start_lock: Arc::new(tokio::sync::Mutex::new(())),
             delegation_repo: Arc::new(RwLock::new(None)),
             remote_approval: Arc::default(),

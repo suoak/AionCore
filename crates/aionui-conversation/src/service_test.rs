@@ -16283,3 +16283,202 @@ async fn c8_issue_comment_posts_only_the_confirmed_text_once() {
     ));
     assert_eq!(port.posts.lock().unwrap().len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// On-demand task worktrees and lightweight non-git execution.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeWorktreePort {
+    git: AtomicBool,
+    existing: Mutex<Vec<aionui_api_types::TaskWorktreeInfo>>,
+    provisioned: AtomicUsize,
+}
+
+fn fake_worktree(id: &str) -> aionui_api_types::TaskWorktreeInfo {
+    aionui_api_types::TaskWorktreeInfo {
+        id: id.to_owned(),
+        path: format!("/wt/{id}"),
+        branch: format!("wm/{id}"),
+        base_ref: "main".into(),
+        base_commit: "abc".into(),
+        status: "ready".into(),
+        source_repo_path: "/repo".into(),
+        fanout_group_id: None,
+        conversation_id: None,
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::board::on_demand_worktree::TaskWorktreePort for FakeWorktreePort {
+    async fn is_git_repository(&self, path: &str) -> Result<bool, ConversationError> {
+        if !Path::new(path).is_dir() {
+            return Err(ConversationError::bad_request("WORKTREE_PATH_INVALID"));
+        }
+        Ok(self.git.load(Ordering::SeqCst))
+    }
+
+    async fn task_worktrees(
+        &self,
+        _user_id: &str,
+        _task_session_id: &str,
+    ) -> Result<Vec<aionui_api_types::TaskWorktreeInfo>, ConversationError> {
+        Ok(self.existing.lock().unwrap().clone())
+    }
+
+    async fn provision_task_worktree(
+        &self,
+        _user_id: &str,
+        _task_session_id: &str,
+        _repo_path: &str,
+        _base_ref: Option<&str>,
+        _title: &str,
+    ) -> Result<(aionui_api_types::TaskWorktreeInfo, bool), ConversationError> {
+        self.provisioned.fetch_add(1, Ordering::SeqCst);
+        let info = fake_worktree("wt_new");
+        self.existing.lock().unwrap().push(info.clone());
+        Ok((info, false))
+    }
+}
+
+async fn stored_prompt(db: &aionui_db::Database, id: &str) -> Option<String> {
+    use aionui_db::ITaskBoardRepository;
+    aionui_db::SqliteTaskBoardRepository::new(db.pool().clone())
+        .get_task_flow("user_1", id)
+        .await
+        .unwrap()
+        .unwrap()
+        .prompt_json
+}
+
+#[tokio::test]
+async fn worktree_mode_is_stored_only_when_not_eager_and_reaches_the_launch() {
+    use crate::task_flow::stored_worktree_mode;
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let service = board_service(&db);
+    let port = Arc::new(RecordingLaunchPort::default());
+    service.with_task_launch_port(port.clone());
+
+    // Default: nothing stored, eager launch (backwards compatible).
+    let default_id = startable_task(
+        &service,
+        json!({ "assistant_id": "a", "prompt": { "text": "x" }, "repo_path": "/repo/app" }),
+    )
+    .await;
+    assert_eq!(
+        stored_prompt(&db, &default_id).await.as_deref(),
+        Some(r#"{"text":"x"}"#)
+    );
+
+    // A reserved key smuggled inside the prompt is dropped.
+    let smuggled = startable_task(
+        &service,
+        json!({ "assistant_id": "a", "prompt": { "text": "x", "__worktree_mode": "none" } }),
+    )
+    .await;
+    assert_eq!(
+        stored_worktree_mode(stored_prompt(&db, &smuggled).await.as_deref()),
+        aionui_api_types::TaskWorktreeMode::Eager
+    );
+
+    let on_demand = startable_task(
+        &service,
+        json!({ "assistant_id": "a", "repo_path": "/repo/app", "worktree_mode": "on_demand" }),
+    )
+    .await;
+    assert_eq!(
+        stored_worktree_mode(stored_prompt(&db, &on_demand).await.as_deref()),
+        aionui_api_types::TaskWorktreeMode::OnDemand
+    );
+    let none = startable_task(
+        &service,
+        json!({ "assistant_id": "a", "prompt": { "text": "y" }, "worktree_mode": "none" }),
+    )
+    .await;
+
+    service.set_max_running_tasks(8);
+    for id in [&default_id, &on_demand, &none] {
+        service.start_task("user_1", id).await.unwrap();
+    }
+    let launched = port.launched.lock().unwrap().clone();
+    let mode_of = |id: &str| {
+        launched
+            .iter()
+            .find(|spec| spec.task_session_id == id)
+            .unwrap()
+            .worktree_mode
+    };
+    assert_eq!(mode_of(&default_id), aionui_api_types::TaskWorktreeMode::Eager);
+    assert_eq!(mode_of(&on_demand), aionui_api_types::TaskWorktreeMode::OnDemand);
+    assert_eq!(mode_of(&none), aionui_api_types::TaskWorktreeMode::None);
+    // The prompt text is unaffected by the reserved key.
+    assert_eq!(
+        launched
+            .iter()
+            .find(|spec| spec.task_session_id == on_demand)
+            .unwrap()
+            .prompt,
+        "Do it"
+    );
+
+    let bad: Result<CreateTaskSessionRequest, _> = serde_json::from_value(json!({
+        "title": "t", "mode": "agent", "agent_type": "x", "worktree_mode": "later"
+    }));
+    assert!(bad.is_err());
+}
+
+#[tokio::test]
+async fn on_demand_provision_creates_once_and_reports_conflicts_and_non_git() {
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let service = board_service(&db);
+    let port = Arc::new(FakeWorktreePort::default());
+    port.git.store(true, Ordering::SeqCst);
+    service.with_task_worktree_port(port.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().to_string_lossy().into_owned();
+
+    let id = startable_task(
+        &service,
+        json!({ "assistant_id": "a", "repo_path": repo, "worktree_mode": "on_demand" }),
+    )
+    .await;
+    let response = service.provision_task_worktree("user_1", &id).await.unwrap();
+    assert_eq!(response.worktree.id, "wt_new");
+    assert_eq!(response.worktree_mode, aionui_api_types::TaskWorktreeMode::OnDemand);
+    assert_eq!(response.task.id, id);
+    assert!(matches!(
+        service.provision_task_worktree("user_1", &id).await,
+        Err(ConversationError::Busy { .. })
+    ));
+    assert_eq!(port.provisioned.load(Ordering::SeqCst), 1);
+
+    // Non-git workspace: clear 400.
+    port.git.store(false, Ordering::SeqCst);
+    port.existing.lock().unwrap().clear();
+    let plain = startable_task(&service, json!({ "assistant_id": "a", "repo_path": repo })).await;
+    assert!(matches!(
+        service.provision_task_worktree("user_1", &plain).await,
+        Err(ConversationError::BadRequest { reason }) if reason.starts_with("NOT_A_REPOSITORY")
+    ));
+
+    // No repo_path at all.
+    let no_repo = startable_task(&service, json!({ "assistant_id": "a" })).await;
+    assert!(matches!(
+        service.provision_task_worktree("user_1", &no_repo).await,
+        Err(ConversationError::BadRequest { .. })
+    ));
+
+    // Unknown task.
+    assert!(matches!(
+        service.provision_task_worktree("user_1", "missing").await,
+        Err(ConversationError::NotFoundReason { .. })
+    ));
+    // Other users cannot see it.
+    seed_test_user(db.pool(), "user_2").await;
+    assert!(matches!(
+        service.provision_task_worktree("user_2", &plain).await,
+        Err(ConversationError::NotFoundReason { .. })
+    ));
+}

@@ -283,6 +283,72 @@ pub struct CreateTaskFlowFields {
     /// Message id the task was made from (`source = conversation`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
+    /// When the task's git worktree is created. Absent = `eager` (today's
+    /// behavior). See [`TaskWorktreeMode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_mode: Option<TaskWorktreeMode>,
+}
+
+/// When a task with a `repo_path` gets its isolated git worktree.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskWorktreeMode {
+    /// `start` creates a one-slot fan-out worktree when `repo_path` is a git
+    /// repository (the original behavior). A `repo_path` that exists but is
+    /// not a git repository runs as a plain conversation in that folder.
+    #[default]
+    Eager,
+    /// `start` never creates a worktree; the task runs as a plain
+    /// conversation in `repo_path`. `POST /api/task-sessions/{id}/worktree`
+    /// creates the isolated worktree later.
+    OnDemand,
+    /// Never create a worktree for this task; always run in `repo_path`.
+    None,
+}
+
+impl TaskWorktreeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eager => "eager",
+            Self::OnDemand => "on_demand",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "eager" => Some(Self::Eager),
+            "on_demand" => Some(Self::OnDemand),
+            "none" => Some(Self::None),
+            _ => Option::None,
+        }
+    }
+}
+
+/// A managed git worktree recorded for a task session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskWorktreeInfo {
+    pub id: String,
+    pub path: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub base_commit: String,
+    pub status: String,
+    pub source_repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fanout_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+}
+
+/// `POST /api/task-sessions/{id}/worktree` response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProvisionTaskWorktreeResponse {
+    pub task_session_id: String,
+    /// Mode stored at creation (`eager` when none was requested).
+    pub worktree_mode: TaskWorktreeMode,
+    pub worktree: TaskWorktreeInfo,
+    pub task: TaskSessionResponse,
 }
 
 fn default_task_session_status() -> TaskSessionStatus {
