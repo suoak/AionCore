@@ -271,8 +271,14 @@ pub(crate) fn build_fanout_state(
     }));
     services
         .conversation_service
+        .with_task_worktree_port(Arc::new(TaskWorktreeAdapter {
+            worktrees: worktree.clone(),
+        }));
+    services
+        .conversation_service
         .with_task_launch_port(Arc::new(TaskLaunchAdapter {
             fanout: service.clone(),
+            worktrees: worktree.clone(),
             slots: FanoutConversationsAdapter {
                 conversations: services.conversation_service.clone(),
                 task_manager: services.worker_task_manager.clone(),
@@ -366,6 +372,7 @@ impl aionui_conversation::delegation::DelegationLaunchPort for DelegationLaunchA
 pub(crate) struct TaskLaunchAdapter {
     fanout: aionui_worktree::FanoutService,
     slots: FanoutConversationsAdapter,
+    worktrees: WorktreeService,
 }
 
 fn launch_error(message: String) -> aionui_conversation::ConversationError {
@@ -381,38 +388,69 @@ impl aionui_conversation::board::start::TaskLaunchPort for TaskLaunchAdapter {
     ) -> Result<aionui_conversation::board::start::TaskLaunched, aionui_conversation::ConversationError> {
         use aionui_worktree::IFanoutConversations;
         if let Some(repo_path) = spec.repo_path.clone() {
-            let group = self
-                .fanout
-                .create(
-                    user_id,
-                    aionui_worktree::fanout_types::CreateFanoutGroupRequest {
-                        repo_path,
-                        base_ref: spec.base_ref.clone(),
-                        prompt: spec.prompt.clone(),
-                        files: Vec::new(),
-                        sessions: Vec::new(),
-                        task_session_id: Some(spec.task_session_id.clone()),
-                        max_parallel: None,
-                        title: Some(spec.title.clone()),
-                        slots: vec![aionui_worktree::fanout_types::FanoutSlotRequest {
-                            assistant_id: spec.assistant_id.clone(),
-                            model: None,
-                            permission: None,
-                        }],
-                        hold_prompt: spec.plan_first,
-                    },
-                )
+            // A worktree provisioned on demand before start is used by the run.
+            let shared = self
+                .worktrees
+                .work_item_worktree(user_id, &spec.task_session_id)
                 .await
                 .map_err(|error| launch_error(format!("{}: {error}", error.code())))?;
-            return Ok(aionui_conversation::board::start::TaskLaunched {
-                conversation_id: group.slots.first().and_then(|slot| slot.conversation_id.clone()),
-                fanout_group_id: Some(group.id),
-            });
+            let eager = spec.worktree_mode == aionui_api_types::TaskWorktreeMode::Eager;
+            // Non-git folders run lightweight (plain conversation in that
+            // folder) instead of failing in the fan-out.
+            let git = if shared.is_none() && eager {
+                self.worktrees
+                    .is_git_repository(&repo_path)
+                    .await
+                    .map_err(|error| launch_error(format!("{}: {error}", error.code())))?
+            } else {
+                false
+            };
+            if shared.is_none() && eager && git {
+                let group = self
+                    .fanout
+                    .create(
+                        user_id,
+                        aionui_worktree::fanout_types::CreateFanoutGroupRequest {
+                            repo_path,
+                            base_ref: spec.base_ref.clone(),
+                            prompt: spec.prompt.clone(),
+                            files: Vec::new(),
+                            sessions: Vec::new(),
+                            task_session_id: Some(spec.task_session_id.clone()),
+                            max_parallel: None,
+                            title: Some(spec.title.clone()),
+                            slots: vec![aionui_worktree::fanout_types::FanoutSlotRequest {
+                                assistant_id: spec.assistant_id.clone(),
+                                model: None,
+                                permission: None,
+                            }],
+                            hold_prompt: spec.plan_first,
+                        },
+                    )
+                    .await
+                    .map_err(|error| launch_error(format!("{}: {error}", error.code())))?;
+                return Ok(aionui_conversation::board::start::TaskLaunched {
+                    conversation_id: group.slots.first().and_then(|slot| slot.conversation_id.clone()),
+                    fanout_group_id: Some(group.id),
+                });
+            }
         }
         self.slots
             .check_assistant(user_id, &spec.assistant_id)
             .await
             .map_err(|error| launch_error(format!("assistant {}: {error}", spec.assistant_id)))?;
+        let shared = match spec.repo_path.as_deref() {
+            Some(_) => self
+                .worktrees
+                .work_item_worktree(user_id, &spec.task_session_id)
+                .await
+                .map_err(|error| launch_error(format!("{}: {error}", error.code())))?,
+            None => None,
+        };
+        let extra = match (shared.as_ref(), spec.repo_path.as_deref()) {
+            (Some(_), _) | (None, None) => serde_json::json!({}),
+            (None, Some(workspace)) => serde_json::json!({ "workspace": workspace }),
+        };
         let req = aionui_api_types::CreateConversationRequest {
             r#type: None,
             name: Some(spec.title.clone()),
@@ -424,8 +462,8 @@ impl aionui_conversation::board::start::TaskLaunchPort for TaskLaunchAdapter {
             }),
             source: None,
             channel_chat_id: None,
-            extra: serde_json::json!({}),
-            worktree_id: None,
+            extra,
+            worktree_id: shared.map(|row| row.id),
         };
         let conversation_id = self.slots.conversations.create(user_id, req).await?.id;
         // 3.0 C4: a plan-first task gets its strict planning turn from Core.
@@ -681,6 +719,104 @@ impl aionui_team::SquadWorkItemWorktreePort for SquadWorkItemWorktreeAdapter {
             source_repo_path: wt.row.source_repo_path,
             reused: wt.reused,
         }))
+    }
+}
+
+/// On-demand task worktrees: git detection, lookup and creation through the
+/// managed worktree service.
+pub(crate) struct TaskWorktreeAdapter {
+    pub(crate) worktrees: WorktreeService,
+}
+
+fn row_info(row: &aionui_worktree::store::WorktreeRow) -> aionui_api_types::TaskWorktreeInfo {
+    aionui_api_types::TaskWorktreeInfo {
+        id: row.id.clone(),
+        path: row.path.clone(),
+        branch: row.branch.clone(),
+        base_ref: row.base_ref.clone(),
+        base_commit: row.base_commit.clone(),
+        status: row.status.clone(),
+        source_repo_path: row.source_repo_path.clone(),
+        fanout_group_id: row.fanout_group_id.clone(),
+        conversation_id: row.conversation_id.clone(),
+    }
+}
+
+fn response_info(row: &aionui_worktree::types::WorktreeResponse) -> aionui_api_types::TaskWorktreeInfo {
+    aionui_api_types::TaskWorktreeInfo {
+        id: row.id.clone(),
+        path: row.path.clone(),
+        branch: row.branch.clone(),
+        base_ref: row.base_ref.clone(),
+        base_commit: row.base_commit.clone(),
+        status: row.status.clone(),
+        source_repo_path: row.source_repo_path.clone(),
+        fanout_group_id: row.fanout_group_id.clone(),
+        conversation_id: row.conversation_id.clone(),
+    }
+}
+
+const LIVE_WORKTREE_STATUSES: [&str; 3] = ["creating", "ready", "unbound"];
+
+async fn live_task_worktrees(
+    worktrees: &WorktreeService,
+    user_id: &str,
+    task_session_id: &str,
+) -> Result<Vec<aionui_worktree::types::WorktreeResponse>, WorktreeError> {
+    let rows = worktrees
+        .list(
+            user_id,
+            aionui_worktree::types::ListWorktreesQuery {
+                task_session_id: Some(task_session_id.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| LIVE_WORKTREE_STATUSES.contains(&row.status.as_str()))
+        .collect())
+}
+
+#[async_trait]
+impl aionui_conversation::board::on_demand_worktree::TaskWorktreePort for TaskWorktreeAdapter {
+    async fn is_git_repository(&self, path: &str) -> Result<bool, aionui_conversation::ConversationError> {
+        self.worktrees
+            .is_git_repository(path)
+            .await
+            .map_err(|error| match error {
+                WorktreeError::BadRequest(message) => aionui_conversation::ConversationError::BadRequest {
+                    reason: format!("WORKTREE_PATH_INVALID: {message}"),
+                },
+                other => launch_error(format!("{}: {other}", other.code())),
+            })
+    }
+
+    async fn task_worktrees(
+        &self,
+        user_id: &str,
+        task_session_id: &str,
+    ) -> Result<Vec<aionui_api_types::TaskWorktreeInfo>, aionui_conversation::ConversationError> {
+        let rows = live_task_worktrees(&self.worktrees, user_id, task_session_id)
+            .await
+            .map_err(|error| launch_error(format!("{}: {error}", error.code())))?;
+        Ok(rows.iter().map(response_info).collect())
+    }
+
+    async fn provision_task_worktree(
+        &self,
+        user_id: &str,
+        task_session_id: &str,
+        repo_path: &str,
+        base_ref: Option<&str>,
+        title: &str,
+    ) -> Result<(aionui_api_types::TaskWorktreeInfo, bool), aionui_conversation::ConversationError> {
+        let (row, reused) = self
+            .worktrees
+            .provision_task_worktree(user_id, task_session_id, repo_path, base_ref, Some(title))
+            .await
+            .map_err(|error| launch_error(format!("{}: {error}", error.code())))?;
+        Ok((row_info(&row), reused))
     }
 }
 

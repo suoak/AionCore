@@ -40,6 +40,7 @@ pub mod cron_task;
 pub mod delivery;
 pub mod github_import;
 pub mod issue_flow;
+pub mod on_demand_worktree;
 pub(crate) mod plan_first;
 pub mod start;
 
@@ -298,6 +299,8 @@ fn item_response(row: TaskBoardItemRow) -> Result<TaskBoardItemResponse, Convers
         plan_first: row.plan_first != 0,
         queued_at: row.queued_at,
         delivery,
+        repo_path: row.repo_path.filter(|path| !path.trim().is_empty()),
+        worktree_mode: Some(crate::task_flow::stored_worktree_mode(row.prompt_json.as_deref())),
     })
 }
 

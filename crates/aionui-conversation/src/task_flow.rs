@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use aionui_api_types::{CreateTaskFlowFields, TaskSource};
+use aionui_api_types::{CreateTaskFlowFields, TaskSource, TaskWorktreeMode};
 use aionui_db::SetTaskFlowParams;
 
 use crate::error::ConversationError;
@@ -128,6 +128,9 @@ pub fn validate_task_flow(
         return Err(bad("`base_ref` is not a valid git ref"));
     }
     let source_ref = trimmed(flow.source_ref.as_ref(), "source_ref", TASK_SOURCE_REF_MAX_CHARS)?;
+    // The mode lives under a reserved key of the stored prompt object (no
+    // schema change). A client-supplied reserved key is never trusted.
+    let prompt_json = embed_worktree_mode(prompt_json, flow.worktree_mode)?;
     Ok(ValidatedTaskFlow {
         assistant_id,
         prompt_json,
@@ -169,6 +172,53 @@ impl ConversationService {
         .await?;
         Ok(())
     }
+}
+
+/// Reserved key of the stored prompt object holding a non-default
+/// `TaskWorktreeMode`. Prompt readers only use `text`, so it is inert.
+pub const WORKTREE_MODE_PROMPT_KEY: &str = "__worktree_mode";
+
+fn embed_worktree_mode(
+    prompt_json: Option<String>,
+    mode: Option<TaskWorktreeMode>,
+) -> Result<Option<String>, ConversationError> {
+    let had_prompt = prompt_json.is_some();
+    let mut object = match prompt_json {
+        Some(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        },
+        None => serde_json::Map::new(),
+    };
+    object.remove(WORKTREE_MODE_PROMPT_KEY);
+    let store_mode = matches!(mode, Some(m) if m != TaskWorktreeMode::Eager);
+    if let (true, Some(mode)) = (store_mode, mode) {
+        object.insert(
+            WORKTREE_MODE_PROMPT_KEY.to_owned(),
+            serde_json::Value::String(mode.as_str().to_owned()),
+        );
+    }
+    if !had_prompt && !store_mode {
+        return Ok(None);
+    }
+    let text = serde_json::Value::Object(object).to_string();
+    if text.len() > TASK_PROMPT_MAX_BYTES {
+        return Err(bad(format!("`prompt` must be at most {TASK_PROMPT_MAX_BYTES} bytes")));
+    }
+    Ok(Some(text))
+}
+
+/// The worktree mode stored with a task; `eager` when none was requested.
+pub fn stored_worktree_mode(prompt_json: Option<&str>) -> TaskWorktreeMode {
+    prompt_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get(WORKTREE_MODE_PROMPT_KEY)
+                .and_then(|mode| mode.as_str())
+                .and_then(TaskWorktreeMode::parse)
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

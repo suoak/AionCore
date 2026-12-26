@@ -151,6 +151,73 @@ impl WorktreeService {
         Ok(Some(WorkItemWorktree { row, reused: false }))
     }
 
+    /// Whether `path` is an existing directory inside a git repository.
+    /// `Ok(false)` when the directory exists but is not a repository; an
+    /// error when it does not exist or git is unavailable.
+    pub async fn is_git_repository(&self, path: &str) -> Result<bool, WorktreeError> {
+        let raw = path.trim();
+        if raw.is_empty() || !Path::new(raw).is_dir() {
+            return Err(WorktreeError::BadRequest(format!(
+                "'{raw}' is not an existing directory"
+            )));
+        }
+        self.ensure_git().await?;
+        match self.resolve_repo(raw).await {
+            Ok(_) => Ok(true),
+            Err(WorktreeError::NotARepository(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// On-demand: create the task's shared worktree from `base_ref` (or the
+    /// default base) and wait until it is ready. Returns the row and whether
+    /// a live shared worktree already existed (then nothing is created).
+    pub async fn provision_task_worktree(
+        &self,
+        user_id: &str,
+        task_session_id: &str,
+        repo_path: &str,
+        base_ref: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<(WorktreeRow, bool), WorktreeError> {
+        let lock = self.work_item_lock(user_id, task_session_id);
+        let _guard = lock.lock().await;
+        if let Some(row) = self.work_item_worktree(user_id, task_session_id).await? {
+            return Ok((row, true));
+        }
+        self.resolve_repo(repo_path).await?;
+        let created = self
+            .create(
+                user_id,
+                CreateWorktreeRequest {
+                    repo_path: repo_path.to_owned(),
+                    base_ref: base_ref.map(str::to_owned),
+                    branch: None,
+                    title: title.map(str::to_owned),
+                    task_session_id: Some(task_session_id.to_owned()),
+                },
+            )
+            .await?;
+        self.wait_idle(&created.id).await;
+        let row = self.store().get(user_id, &created.id).await?;
+        if row.status != STATUS_READY {
+            let message = row
+                .error_message
+                .clone()
+                .unwrap_or_else(|| format!("worktree ended in status {}", row.status));
+            return Err(WorktreeError::Git(message));
+        }
+        tracing::info!(
+            event = "worktree.task_on_demand_created",
+            worktree_id = %row.id,
+            user_id,
+            task_session_id,
+            path = %row.path,
+            branch = %row.branch,
+            "created the task's worktree on demand"
+        );
+        Ok((row, false))
+    }
     /// The work item reached `done` / `cancelled`: mark (never remove) its
     /// live shared worktrees. Returns the rows that were marked.
     pub async fn mark_work_item_closed(
