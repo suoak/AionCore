@@ -23,6 +23,7 @@ pub struct ApprovalRequestRow {
     pub target_branch: Option<String>,
     pub strategy: Option<String>,
     pub digest: String,
+    pub subject_digest: Option<String>,
     pub status: String,
     pub requested_at: TimestampMs,
     pub expires_at: TimestampMs,
@@ -50,6 +51,7 @@ pub struct NewApprovalRequest<'a> {
     pub target_branch: Option<&'a str>,
     pub strategy: Option<&'a str>,
     pub digest: &'a str,
+    pub subject_digest: Option<&'a str>,
     pub requested_at: TimestampMs,
     pub expires_at: TimestampMs,
 }

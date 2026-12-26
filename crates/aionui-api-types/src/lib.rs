@@ -34,6 +34,7 @@ mod office;
 mod project;
 mod provider;
 mod provider_account;
+mod release_lock;
 mod remote_agent;
 mod remote_approval;
 mod response;
@@ -239,6 +240,10 @@ pub use provider_account::{
     ProviderGroupView, ProviderMultiAccountMode, ProviderQuotaView, ProviderQuotaWindow, TestProviderAccountRequest,
     TestProviderAccountResponse, UpdateProviderAccountPolicyRequest, UpdateProviderAccountRequest, mask_api_key,
     mask_email,
+};
+pub use release_lock::{
+    ReleaseLockActionKind, ReleaseLockBackendSupport, ReleaseLockCapability, ReleaseLockDecision,
+    ReleaseLockEventResponse, ReleaseLockSummary,
 };
 pub use remote_agent::{
     CreateRemoteAgentRequest, HandshakeResponse, RemoteAgentListItem, RemoteAgentResponse,

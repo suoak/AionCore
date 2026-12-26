@@ -45,6 +45,8 @@ pub(crate) const EVENT_APPROVAL_REQUEST_CHANGED: &str = "approval.request.change
 /// Who answered remotely.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteDecider {
+    /// The local desktop / WebUI user session (used for `kind = 'release'`).
+    Desktop,
     /// A paired device (already authenticated and unrevoked by the
     /// device-token middleware).
     Device(String),
@@ -55,6 +57,7 @@ pub enum RemoteDecider {
 impl RemoteDecider {
     pub fn label(&self) -> String {
         match self {
+            Self::Desktop => "desktop".to_owned(),
             Self::Device(id) => format!("device:{id}"),
             Self::Im { platform, identity } => format!("im:{platform}:{identity}"),
         }
@@ -63,7 +66,7 @@ impl RemoteDecider {
     fn actor_kind(&self) -> AuditActorKind {
         match self {
             Self::Device(_) => AuditActorKind::Device,
-            Self::Im { .. } => AuditActorKind::User,
+            Self::Desktop | Self::Im { .. } => AuditActorKind::User,
         }
     }
 }
@@ -179,6 +182,7 @@ pub(crate) fn request_response(row: ApprovalRequestRow) -> Result<ApprovalReques
         id: row.id,
         task_session_id: row.task_session_id,
         digest: row.digest,
+        subject_digest: row.subject_digest,
         approval_id: row.approval_id,
         artifact_id: row.artifact_id,
         fanout_group_id: row.fanout_group_id,
@@ -226,11 +230,15 @@ impl ConversationService {
         write(&self.remote_approval.audit, audit);
     }
 
+    pub(crate) fn remote_approval_audit(&self) -> Option<AuditSink> {
+        read(&self.remote_approval.audit)
+    }
+
     fn approval_request_repo_optional(&self) -> Option<Arc<dyn IApprovalRequestRepository>> {
         read(&self.remote_approval.repo)
     }
 
-    fn approval_request_repo(&self) -> Result<Arc<dyn IApprovalRequestRepository>, ConversationError> {
+    pub(crate) fn approval_request_repo(&self) -> Result<Arc<dyn IApprovalRequestRepository>, ConversationError> {
         self.approval_request_repo_optional()
             .ok_or_else(|| ConversationError::internal("Remote approval is not configured"))
     }
@@ -412,6 +420,11 @@ impl ConversationService {
                     .find(|row| row.status == "pending" && row.approval_type == kind)
                     .ok_or_else(|| conflict("approval_not_pending", format!("no pending {kind} approval")))?;
                 self.issue_for_approval(user_id, &task.title, &approval).await?
+            }
+            ApprovalRequestKind::Release => {
+                return Err(ConversationError::bad_request(
+                    "Release lock approval requests are issued automatically on interception",
+                ));
             }
             ApprovalRequestKind::Adopt => {
                 let strategy = request.strategy.as_deref().unwrap_or("squash");
@@ -602,6 +615,7 @@ impl ConversationService {
 
     async fn check_identity(&self, user_id: &str, decider: &RemoteDecider) -> Result<(), ConversationError> {
         match decider {
+            RemoteDecider::Desktop => Ok(()),
             // The device-token middleware already refused unknown, revoked
             // and inactive devices and bound the request to their owner.
             RemoteDecider::Device(id) if !id.trim().is_empty() => Ok(()),
@@ -813,6 +827,22 @@ impl ConversationService {
                     _ => Err("the approval is no longer pending".into()),
                 }
             }
+            "release" => {
+                let repo = self
+                    .release_lock_repo()
+                    .ok_or_else(|| "release lock repository is not configured".to_owned())?;
+                let ev = repo
+                    .find_by_approval_request(user_id, &row.id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "release lock event not found".to_owned())?;
+                let expected = row.subject_digest.as_deref().unwrap_or(&row.digest);
+                if ev.decision == "blocked" && ev.command_digest == expected {
+                    Ok(())
+                } else {
+                    Err("release lock command digest changed or event already resolved".into())
+                }
+            }
             "adopt" => {
                 let port = read(&self.remote_approval.adopt).ok_or("remote adopt is not configured")?;
                 let info = port
@@ -847,6 +877,7 @@ impl ConversationService {
         decider: &RemoteDecider,
     ) -> ApprovalRequestRow {
         let outcome: Result<Option<String>, ConversationError> = match row.kind.as_str() {
+            "release" => self.resolve_release_approval_decision(user_id, &row.id, approve).await,
             "plan" | "goal" => self.resolve_remote_plan(user_id, &row, approve, comment, decider).await,
             "adopt" if approve => match read(&self.remote_approval.adopt) {
                 Some(port) => port
@@ -918,6 +949,7 @@ impl ConversationService {
             .await?;
         let label = decider.label();
         let via = match decider {
+            RemoteDecider::Desktop => crate::TaskApprovalDecider::Device("desktop"),
             RemoteDecider::Device(id) => crate::TaskApprovalDecider::Device(id),
             RemoteDecider::Im { .. } => crate::TaskApprovalDecider::Im(&label),
         };

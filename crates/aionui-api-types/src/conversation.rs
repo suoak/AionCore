@@ -737,6 +737,8 @@ pub struct ConversationResponse {
     /// `None` on list responses. See [`PromptCapabilityView`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_capability: Option<PromptCapabilityView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_lock: Option<crate::ReleaseLockSummary>,
     pub created_at: TimestampMs,
     pub modified_at: TimestampMs,
     pub extra: serde_json::Value,
@@ -1245,6 +1247,7 @@ mod tests {
             extra: json!({ "workspace": "/project" }),
             fork_capability: None,
             prompt_capability: None,
+            release_lock: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["id"], "conv_1");
@@ -1287,6 +1290,7 @@ mod tests {
             extra: json!({}),
             fork_capability: None,
             prompt_capability: None,
+            release_lock: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert!(json.get("model").is_none(), "model None should be omitted");
@@ -1323,6 +1327,7 @@ mod tests {
             extra: json!({}),
             fork_capability: None,
             prompt_capability: None,
+            release_lock: None,
         };
         let serialized = serde_json::to_string(&resp).unwrap();
         let deserialized: ConversationResponse = serde_json::from_str(&serialized).unwrap();
@@ -1413,6 +1418,7 @@ mod tests {
                 extra: json!({}),
                 fork_capability: None,
                 prompt_capability: None,
+                release_lock: None,
             },
         };
         let json = serde_json::to_value(&item).unwrap();
@@ -1454,6 +1460,7 @@ mod tests {
                 extra: json!({}),
                 fork_capability: None,
                 prompt_capability: None,
+                release_lock: None,
             },
         };
         let serialized = serde_json::to_string(&item).unwrap();
@@ -1547,6 +1554,7 @@ mod tests {
                 extra: json!({}),
                 fork_capability: None,
                 prompt_capability: None,
+                release_lock: None,
             }],
             total: 1,
             has_more: false,
@@ -1603,6 +1611,7 @@ mod tests {
                     extra: json!({}),
                     fork_capability: None,
                     prompt_capability: None,
+                    release_lock: None,
                 },
             }],
             total: 1,

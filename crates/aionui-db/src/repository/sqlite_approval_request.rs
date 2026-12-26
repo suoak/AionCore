@@ -8,7 +8,7 @@ use crate::repository::approval_request::{
 };
 
 const COLUMNS: &str = "id, user_id, task_session_id, kind, approval_id, artifact_id, artifact_hash, fanout_group_id, \
-     slot, diff_digest, target_branch, strategy, digest, status, requested_at, expires_at, decided_at, decided_by, \
+     slot, diff_digest, target_branch, strategy, digest, subject_digest, status, requested_at, expires_at, decided_at, decided_by, \
      reason, result_ref, error";
 
 #[derive(Clone)]
@@ -38,9 +38,9 @@ impl IApprovalRequestRepository for SqliteApprovalRequestRepository {
         .await?;
         let inserted = sqlx::query(
             "INSERT INTO approval_requests (id, user_id, task_session_id, kind, approval_id, artifact_id, \
-             artifact_hash, fanout_group_id, slot, diff_digest, target_branch, strategy, digest, status, \
+             artifact_hash, fanout_group_id, slot, diff_digest, target_branch, strategy, digest, subject_digest, status, \
              requested_at, expires_at) \
-             SELECT ?, ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ? FROM task_sessions \
+             SELECT ?, ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ? FROM task_sessions \
              WHERE id = ? AND user_id = ?",
         )
         .bind(new.id)
@@ -55,6 +55,7 @@ impl IApprovalRequestRepository for SqliteApprovalRequestRepository {
         .bind(new.target_branch)
         .bind(new.strategy)
         .bind(new.digest)
+        .bind(new.subject_digest)
         .bind(new.requested_at)
         .bind(new.expires_at)
         .bind(new.task_session_id)

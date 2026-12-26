@@ -955,22 +955,25 @@ async fn decide_approval_request(
     Path(id): Path<String>,
     body: Result<Json<aionui_api_types::RemoteApprovalDecisionRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<aionui_api_types::ApprovalRequestResponse>>, ApiError> {
-    let Some(Extension(device)) = device else {
-        return Err(ConversationError::Forbidden {
-            reason: "approval_identity_untrusted: remote decisions need a paired device".into(),
+    let decider = match device {
+        Some(Extension(device)) => crate::remote_approval::RemoteDecider::Device(device.device_id.clone()),
+        None => {
+            let existing = state.service.get_approval_request(&user.id, &id).await?;
+            if existing.kind == aionui_api_types::ApprovalRequestKind::Release {
+                crate::remote_approval::RemoteDecider::Desktop
+            } else {
+                return Err(ConversationError::Forbidden {
+                    reason: "approval_identity_untrusted: remote decisions need a paired device".into(),
+                }
+                .into());
+            }
         }
-        .into());
     };
     let Json(req) = body.map_err(ApiError::from)?;
     Ok(Json(ApiResponse::ok(
         state
             .service
-            .decide_approval_request_remotely(
-                &user.id,
-                &id,
-                req,
-                crate::remote_approval::RemoteDecider::Device(device.device_id.clone()),
-            )
+            .decide_approval_request_remotely(&user.id, &id, req, decider)
             .await?,
     )))
 }

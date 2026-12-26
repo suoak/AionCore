@@ -626,6 +626,9 @@ fn build_conversation_service(deps: ConversationServiceDeps<'_>) -> Conversation
     service.with_approval_request_repo(Arc::new(aionui_db::SqliteApprovalRequestRepository::new(
         deps.database.pool().clone(),
     )));
+    service.with_release_lock_repo(Arc::new(aionui_db::SqliteReleaseLockRepository::new(
+        deps.database.pool().clone(),
+    )));
     service.with_evolution_evidence_repo(Arc::new(aionui_db::SqliteExperienceArticleRepository::new(
         deps.database.pool().clone(),
     )));
