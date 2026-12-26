@@ -2096,7 +2096,12 @@ async fn reader_task(
                             }
                             continue;
                         }
-                        for ev in map_notification(m, params) {
+                        let mut mapped = map_notification(m, params);
+                        if m == "thread/tokenUsage/updated" {
+                            let model = current_model.lock().await.clone();
+                            fill_codex_context_window(&mut mapped, params, model.as_deref());
+                        }
+                        for ev in mapped {
                             emit(&event_tx, &session_id, cur, scope_notice_to_turn(ev, cur));
                         }
                     }
@@ -3905,6 +3910,25 @@ fn map_usage(params: &Value) -> Vec<SessionEvent> {
     events
 }
 
+/// Fill `UsageDelta.context_window` for Codex token-usage reports.
+///
+/// Codex's `tokenUsage.modelContextWindow` is forwarded when it is positive and
+/// not the known stand-in value (see `map_usage`). Otherwise the built-in model
+/// catalog is consulted for the session's current model; an unknown model keeps
+/// the window `None` (never invented).
+fn fill_codex_context_window(events: &mut [SessionEvent], params: &Value, model: Option<&str>) {
+    let reported = params
+        .get("tokenUsage")
+        .and_then(|usage| usage.get("modelContextWindow"))
+        .and_then(Value::as_u64);
+    let resolved = aionui_common::resolve_codex_context_window(reported, model);
+    for event in events {
+        if let SessionEvent::UsageDelta { context_window, .. } = event {
+            *context_window = resolved;
+        }
+    }
+}
+
 fn token_usage_counters(value: &Value) -> crate::event::TokenUsageCounters {
     let get = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
     crate::event::TokenUsageCounters {
@@ -3996,6 +4020,54 @@ mod usage_window_tests {
                     && total.total_tokens == 130
                     && last.total_tokens == 10
         ));
+    }
+
+    fn window_of(events: &[SessionEvent]) -> Option<u64> {
+        events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::UsageDelta { context_window, .. } => Some(*context_window),
+                _ => None,
+            })
+            .expect("UsageDelta")
+    }
+
+    /// A positive `modelContextWindow` that is not the known stand-in is
+    /// forwarded as the backend-reported window, even without a model id.
+    #[test]
+    fn reported_non_standin_window_is_forwarded() {
+        let params = json!({"tokenUsage":{"modelContextWindow":272000,"last":{"totalTokens":5}}});
+        let mut events = map_usage(&params);
+        fill_codex_context_window(&mut events, &params, None);
+        assert_eq!(window_of(&events), Some(272_000));
+        // Backend-reported wins over the catalog.
+        let mut events = map_usage(&params);
+        fill_codex_context_window(&mut events, &params, Some("gpt-5.5"));
+        assert_eq!(window_of(&events), Some(272_000));
+    }
+
+    /// The stand-in 258400 (same for every probed model) is not a model window:
+    /// fall back to the catalog for the current model, else stay unknown.
+    #[test]
+    fn standin_window_falls_back_to_model_catalog() {
+        let params = json!({"tokenUsage":{"modelContextWindow":258400,"last":{"totalTokens":5}}});
+        let mut events = map_usage(&params);
+        fill_codex_context_window(&mut events, &params, Some("gpt-5.5"));
+        assert_eq!(window_of(&events), Some(1_050_000));
+        let mut events = map_usage(&params);
+        fill_codex_context_window(&mut events, &params, Some("my-local-model"));
+        assert_eq!(window_of(&events), None);
+        let mut events = map_usage(&params);
+        fill_codex_context_window(&mut events, &params, None);
+        assert_eq!(window_of(&events), None);
+    }
+
+    #[test]
+    fn absent_window_falls_back_to_model_catalog() {
+        let params = json!({"tokenUsage":{"modelContextWindow":null,"last":{"totalTokens":5}}});
+        let mut events = map_usage(&params);
+        fill_codex_context_window(&mut events, &params, Some("openai/gpt-5-codex"));
+        assert_eq!(window_of(&events), Some(400_000));
     }
 
     /// `modelContextWindow` is `int|null` in the schema — a null (or absent) field

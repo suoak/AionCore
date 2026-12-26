@@ -193,13 +193,28 @@ impl TeamSession {
                 return;
             }
         };
-        let occupancy = usage.as_ref().and_then(ContextOccupancy::from_usage_json);
+        let mut occupancy = usage.as_ref().and_then(ContextOccupancy::from_usage_json);
+        if let Some(reading) = occupancy
+            && reading.size.is_none()
+        {
+            // No backend-reported window: fall back to the model catalog for
+            // the persisted current model, then the slot's configured model.
+            let persisted_model = usage_port
+                .load_current_model_id(&self.user_id, &agent.conversation_id)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::debug!(conversation_id = %agent.conversation_id, %error, "leader proactive compact: model id unreadable");
+                    None
+                });
+            occupancy = Some(reading.with_model_fallback(&[persisted_model.as_deref(), Some(agent.model.as_str())]));
+        }
         // Gate bookkeeping (re-arming below the threshold) runs for every
         // reading; the backend catalog is only consulted when a reading is at
         // or above the threshold, so ordinary wakes pay no catalog lookup.
         let crosses_threshold = occupancy
             .and_then(|reading| reading.percent())
-            .is_some_and(|percent| percent >= crate::proactive_compact::PROACTIVE_COMPACT_THRESHOLD_PERCENT);
+            .zip(occupancy.and_then(|reading| reading.threshold_percent()))
+            .is_some_and(|(percent, threshold)| percent >= threshold);
         if !crosses_threshold {
             let mut gate = self.proactive_compact_gates.entry(slot_id.to_owned()).or_default();
             gate.evaluate(occupancy, std::time::Instant::now());
@@ -5384,6 +5399,7 @@ mod tests {
     #[derive(Default)]
     struct FakeUsagePort {
         usage: Mutex<std::collections::HashMap<String, serde_json::Value>>,
+        models: Mutex<std::collections::HashMap<String, String>>,
     }
 
     impl FakeUsagePort {
@@ -5396,6 +5412,15 @@ mod tests {
         }
     }
 
+    impl FakeUsagePort {
+        fn set_model(&self, conversation_id: &str, model: &str) {
+            self.models
+                .lock()
+                .unwrap()
+                .insert(conversation_id.to_owned(), model.to_owned());
+        }
+    }
+
     #[async_trait::async_trait]
     impl crate::ports::ConversationContextUsagePort for FakeUsagePort {
         async fn load_context_usage(
@@ -5404,6 +5429,14 @@ mod tests {
             conversation_id: &str,
         ) -> Result<Option<serde_json::Value>, TeamError> {
             Ok(self.usage.lock().unwrap().get(conversation_id).cloned())
+        }
+
+        async fn load_current_model_id(
+            &self,
+            _user_id: &str,
+            conversation_id: &str,
+        ) -> Result<Option<String>, TeamError> {
+            Ok(self.models.lock().unwrap().get(conversation_id).cloned())
         }
     }
 
@@ -5508,6 +5541,63 @@ mod tests {
         usage.set("c1", 5_000_000, Some(0));
         session.maybe_proactively_compact_leader("lead-1").await;
         assert_eq!(turns.total_calls(), 0);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn missing_window_falls_back_to_model_catalog() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+
+        // Codex-style snapshot without `size`; persisted model gpt-4o (128K, 80%).
+        usage.set_model("c1", "openai/gpt-4o");
+        usage.set("c1", 90_000, None); // 70%
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.total_calls(), 0);
+        usage.set("c1", 110_000, Some(0)); // aionrs-style size 0 → 85%
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.compact_calls_for("c1"), 1);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn small_catalog_window_uses_seventy_percent_threshold() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+
+        // 32K window: 72% is below 80% but at/above the small-window 70%.
+        usage.set("c1", 23_600, Some(32_768));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.compact_calls_for("c1"), 1);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn backend_reported_window_wins_over_catalog_in_leader_check() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), true).await;
+
+        // Reported 1M window → 30%; the gpt-4o catalog (128K) would say 234%.
+        usage.set_model("c1", "gpt-4o");
+        usage.set("c1", 300_000, Some(1_000_000));
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.total_calls(), 0);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn catalog_resolved_window_still_skips_backend_without_compact() {
+        let turns = Arc::new(CompactRecordingTurnPort::default());
+        let usage = Arc::new(FakeUsagePort::default());
+        let session = proactive_session(turns.clone(), usage.clone(), false).await;
+
+        usage.set_model("c1", "gpt-4o");
+        usage.set("c1", 120_000, None);
+        session.maybe_proactively_compact_leader("lead-1").await;
+        assert_eq!(turns.total_calls(), 0, "unsupported backends never receive /compact");
         session.stop();
     }
 

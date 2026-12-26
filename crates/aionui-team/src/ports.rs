@@ -381,4 +381,11 @@ pub trait ConversationContextUsagePort: Send + Sync {
         user_id: &str,
         conversation_id: &str,
     ) -> Result<Option<serde_json::Value>, TeamError>;
+
+    /// The conversation's currently persisted model id
+    /// (`acp_session.session_config.runtime.current_model_id`), when known.
+    /// Used only to resolve a catalog window when the usage snapshot has none.
+    async fn load_current_model_id(&self, _user_id: &str, _conversation_id: &str) -> Result<Option<String>, TeamError> {
+        Ok(None)
+    }
 }
