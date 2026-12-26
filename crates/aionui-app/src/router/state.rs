@@ -1498,6 +1498,19 @@ impl aionui_team::ConversationContextUsagePort for AcpSessionContextUsage {
             .and_then(|state| state.context_usage_json)
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()))
     }
+
+    async fn load_current_model_id(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<String>, aionui_team::TeamError> {
+        let state = self
+            .repo
+            .load_runtime_state_for_user(user_id, conversation_id)
+            .await
+            .map_err(|error| aionui_team::TeamError::InvalidRequest(format!("model id read failed: {error}")))?;
+        Ok(state.and_then(|state| state.current_model_id))
+    }
 }
 
 /// M8 E7-5: [`BoardWorkItemTimelinePort`] over ConversationService.

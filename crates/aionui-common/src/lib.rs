@@ -13,6 +13,7 @@ mod error;
 pub mod error_extract;
 mod hooks;
 mod id;
+mod model_context_window;
 mod pagination;
 mod timestamp;
 mod types;
@@ -35,6 +36,10 @@ pub use hooks::{
     OnConversationTurnStarting, TurnCancelCause,
 };
 pub use id::{fnv1a_hex8, generate_id, generate_id_with_length, generate_prefixed_id, generate_short_id};
+pub use model_context_window::{
+    CODEX_STANDIN_CONTEXT_WINDOW, catalog_context_window, normalize_model_id, resolve_codex_context_window,
+    resolve_context_window,
+};
 pub use pagination::PaginatedResult;
 pub use timestamp::{TimestampMs, now_ms};
 pub use types::{CommandSpec, Confirmation, ConfirmationOption, EnvVar, ProviderWithModel, UpdateType, VersionInfo};
