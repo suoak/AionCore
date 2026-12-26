@@ -68,6 +68,7 @@ pub use service::{
     RecordTaskContextSnapshotRequest,
 };
 pub use state::ConversationRouterState;
+pub use usage_ledger::load_aionrs_context_usage;
 pub use worktree_binding::{
     IWorktreeBinding, KeptWorkItemWorktree, WORKTREE_BINDING_EXTRA_KEYS, WorktreeBindingError, WorktreeBindingTarget,
 };
