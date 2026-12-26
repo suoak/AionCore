@@ -570,8 +570,11 @@ pub async fn build_module_states(
         .team
         .service
         .with_context_usage_port(Arc::new(AcpSessionContextUsage {
-            repo: Arc::new(aionui_db::SqliteAcpSessionRepository::new(
-                services.database.pool().clone(),
+            repo: Arc::new(super::aionrs_context_usage::AionrsAwareAcpSessionRepository::new(
+                Arc::new(aionui_db::SqliteAcpSessionRepository::new(
+                    services.database.pool().clone(),
+                )),
+                services.conversation_repo.clone(),
             )),
         }));
     // M8 E7-5: Leader eval comments on the linked work-item timeline.
