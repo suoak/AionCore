@@ -3,6 +3,11 @@ name = "aionui-extension"
 version.workspace = true
 edition.workspace = true
 
+[build-dependencies]
+# Build-time digest of the embedded builtin-skills corpus (see build.rs).
+hex.workspace = true
+sha2.workspace = true
+
 [dependencies]
 aionui-common.workspace = true
 aionui-db.workspace = true

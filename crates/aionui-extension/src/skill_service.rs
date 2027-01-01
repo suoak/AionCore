@@ -61,12 +61,23 @@ pub fn builtin_skills_corpus() -> &'static Dir<'static> {
 /// materialized `{data_dir}/builtin-skills` tree whenever embedded skill
 /// files change.
 pub fn builtin_skills_materialize_marker(corpus: &Dir<'static>, package_version: &str) -> String {
+    // The embedded corpus never changes at runtime, and its digest is computed
+    // by `build.rs` with the same algorithm. Only a caller-supplied corpus
+    // (tests) is hashed here; startup no longer re-hashes ~7 MB per launch.
+    let fingerprint = if std::ptr::eq(corpus, builtin_skills_corpus()) {
+        EMBEDDED_BUILTIN_SKILLS_FINGERPRINT.to_owned()
+    } else {
+        builtin_skills_corpus_fingerprint(corpus)
+    };
     format!(
-        "{package_version}+builtin-skills.{}.{}",
-        builtin_skills_corpus_fingerprint(corpus),
+        "{package_version}+builtin-skills.{fingerprint}.{}",
         BUILTIN_SKILLS_BRAND_REVISION
     )
 }
+
+/// Digest of the embedded builtin-skills corpus, precomputed by `build.rs`.
+const EMBEDDED_BUILTIN_SKILLS_FINGERPRINT: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/builtin_skills_fingerprint.txt"));
 
 fn builtin_skills_corpus_fingerprint(corpus: &Dir<'static>) -> String {
     let mut files = Vec::new();
@@ -2289,6 +2300,30 @@ pub(crate) async fn create_symlink(src: &Path, dst: &Path) -> Result<(), Extensi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedded_builtin_skills_marker_uses_build_time_fingerprint() {
+        let corpus = builtin_skills_corpus();
+        let runtime = builtin_skills_corpus_fingerprint(corpus);
+        assert_eq!(
+            EMBEDDED_BUILTIN_SKILLS_FINGERPRINT, runtime,
+            "build.rs fingerprint must match the runtime corpus digest"
+        );
+        assert_eq!(
+            builtin_skills_materialize_marker(corpus, "9.9.9"),
+            format!("9.9.9+builtin-skills.{runtime}.{BUILTIN_SKILLS_BRAND_REVISION}")
+        );
+    }
+
+    #[test]
+    fn caller_supplied_corpus_marker_is_hashed_at_runtime() {
+        // A corpus other than the embedded one must not borrow the embedded digest.
+        let fixture: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/tests/fixtures/builtin-skills-fixture");
+        let marker = builtin_skills_materialize_marker(&fixture, "1.2.3");
+        let expected = builtin_skills_corpus_fingerprint(&fixture);
+        assert!(marker.contains(&expected), "{marker} should contain {expected}");
+        assert!(!marker.contains(EMBEDDED_BUILTIN_SKILLS_FINGERPRINT));
+    }
+
     use super::*;
     use aionui_db::{ISkillRepository, SqliteSkillRepository, init_database_memory};
     use std::io::Write;
