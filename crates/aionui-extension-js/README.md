@@ -75,7 +75,7 @@ release architectures still require separate support and acceptance work.
 
 ## Native dependency scope
 
-The optional, Linux-only `rquickjs` 0.14.0 dependency uses only its loader feature;
+The optional, Linux-only `rquickjs` 0.15.0 dependency uses only its loader feature;
 no allocator/rust-alloc/dyn-load/futures feature is requested. Memory-limit behavior
 requires keeping custom allocator features disabled if dependency features change.
 rquickjs and its QuickJS-NG implementation carry MIT licenses; preserve their

@@ -930,3 +930,106 @@ mod summary_tests {
         assert!(rows.iter().all(|row| row.usage_status == "reported"));
     }
 }
+
+/// `conversations.extra` key holding the latest aionrs context-usage snapshot.
+///
+/// aionrs conversations own no `acp_session` row, so the
+/// `acp_session.session_config.runtime.context_usage` snapshot that ACP agents
+/// persist (and the team leader's proactive compaction reads) has nowhere to
+/// land for them. The snapshot is kept on the conversation row instead, in the
+/// same `{used, size, _meta}` shape.
+pub const AIONRS_CONTEXT_USAGE_EXTRA_KEY: &str = "context_usage";
+
+/// Merge one aionrs `AcpContextUsage` frame into the stored snapshot.
+///
+/// Returns `None` when the frame carries no positive `used` (nothing real was
+/// reported, so nothing is stored and no number is invented). Mirrors the ACP
+/// merge: `used` takes the newer value, while `size` is only replaced when the
+/// incoming frame reports a positive window, so a later `size: 0` ("unknown")
+/// frame never blanks a window an earlier turn established.
+pub fn merge_aionrs_context_usage(previous: Option<&Value>, payload: &Value) -> Option<Value> {
+    let used = payload.get("used").and_then(Value::as_u64).filter(|used| *used > 0)?;
+    let mut snapshot = previous.and_then(Value::as_object).cloned().unwrap_or_default();
+    snapshot.insert("used".into(), Value::from(used));
+    if let Some(size) = payload.get("size").and_then(Value::as_u64).filter(|size| *size > 0) {
+        snapshot.insert("size".into(), Value::from(size));
+    } else {
+        snapshot.entry("size".to_owned()).or_insert(Value::from(0));
+    }
+    if let Some(meta) = payload.get("_meta").filter(|meta| meta.is_object()) {
+        snapshot.insert("_meta".into(), meta.clone());
+    }
+    Some(Value::Object(snapshot))
+}
+
+/// Persist the latest real aionrs context usage on the conversation row so it
+/// survives process restarts and later leader wake-ups. No-op for non-aionrs
+/// conversations (they persist through `acp_session`) and for frames without
+/// positive usage.
+pub async fn persist_aionrs_context_usage(
+    conversation_repo: &dyn IConversationRepository,
+    user_id: &str,
+    conversation_id: &str,
+    payload: &Value,
+) -> Result<bool, ConversationError> {
+    if payload.get("used").and_then(Value::as_u64).is_none_or(|used| used == 0) {
+        return Ok(false);
+    }
+    let conversation = conversation_repo
+        .get(user_id, conversation_id)
+        .await
+        .map_err(|e| ConversationError::internal(format!("Failed to load conversation for context usage: {e}")))?;
+    let Some(conversation) = conversation else {
+        return Ok(false);
+    };
+    if conversation.r#type != "aionrs" {
+        return Ok(false);
+    }
+    let mut extra = match serde_json::from_str::<Value>(&conversation.extra) {
+        Ok(Value::Object(map)) => map,
+        Ok(Value::Null) => serde_json::Map::new(),
+        _ => {
+            warn!(
+                conversation_id,
+                "aionrs context usage: conversation extra is not an object; skipping"
+            );
+            return Ok(false);
+        }
+    };
+    let Some(snapshot) = merge_aionrs_context_usage(extra.get(AIONRS_CONTEXT_USAGE_EXTRA_KEY), payload) else {
+        return Ok(false);
+    };
+    extra.insert(AIONRS_CONTEXT_USAGE_EXTRA_KEY.to_owned(), snapshot);
+    let extra = serde_json::to_string(&Value::Object(extra))
+        .map_err(|e| ConversationError::internal(format!("Failed to encode conversation extra: {e}")))?;
+    conversation_repo
+        .update(
+            user_id,
+            conversation_id,
+            &aionui_db::ConversationRowUpdate {
+                extra: Some(extra),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| ConversationError::internal(format!("Failed to persist aionrs context usage: {e}")))?;
+    Ok(true)
+}
+
+/// Read the aionrs context-usage snapshot stored on the conversation row.
+/// `None` when the conversation is not aionrs or no usage was recorded.
+pub async fn load_aionrs_context_usage(
+    conversation_repo: &dyn IConversationRepository,
+    user_id: &str,
+    conversation_id: &str,
+) -> Result<Option<Value>, ConversationError> {
+    let conversation = conversation_repo
+        .get(user_id, conversation_id)
+        .await
+        .map_err(|e| ConversationError::internal(format!("Failed to load conversation for context usage: {e}")))?;
+    Ok(conversation
+        .filter(|conversation| conversation.r#type == "aionrs")
+        .and_then(|conversation| serde_json::from_str::<Value>(&conversation.extra).ok())
+        .and_then(|extra| extra.get(AIONRS_CONTEXT_USAGE_EXTRA_KEY).cloned())
+        .filter(Value::is_object))
+}

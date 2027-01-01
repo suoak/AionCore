@@ -1,5 +1,6 @@
 //! HTTP router assembly for the application.
 
+mod aionrs_context_usage;
 mod antigravity_hook;
 mod audit_layer;
 mod autopilot_notifier;

@@ -8,10 +8,13 @@
 //! session is still healthy.
 //!
 //! Conservative rules:
-//! - Only a backend-reported window (`size > 0`) yields a percentage. When the
-//!   backend reports no window (codex deliberately does not forward
-//!   `modelContextWindow`; aionrs reports `size: 0`), nothing is triggered and
-//!   no limit is invented.
+//! - A backend-reported window (`size > 0`) always yields the percentage. When
+//!   the backend reported no window (codex stand-in / absent
+//!   `modelContextWindow`; aionrs `size: 0` on an unknown model), the built-in
+//!   model catalog is consulted for the conversation's model id. When neither
+//!   source knows the window, nothing is triggered and no limit is invented.
+//! - The trigger percentage depends on the window tier: small windows
+//!   (<= 64K) compact earlier (70%), standard and large windows keep 80%.
 //! - At most one proactive compact per threshold crossing: after an attempt the
 //!   slot is disarmed until a later reading falls back below the threshold.
 //!   A compact that fails or does nothing therefore cannot loop.
@@ -23,6 +26,28 @@ use std::time::{Duration, Instant};
 /// Occupancy percentage (of the reported window) at or above which the leader
 /// is compacted before its next wake.
 pub(crate) const PROACTIVE_COMPACT_THRESHOLD_PERCENT: u64 = 80;
+
+/// Windows at or below this size are "small" and use the earlier threshold.
+pub(crate) const SMALL_CONTEXT_WINDOW_MAX: u64 = 64_000;
+
+/// Threshold for small windows (`<= SMALL_CONTEXT_WINDOW_MAX`): a small window
+/// leaves little absolute headroom, and one large tool result can overflow it.
+pub(crate) const SMALL_WINDOW_THRESHOLD_PERCENT: u64 = 70;
+
+/// Proactive-compact threshold (percent of the window) for a resolved window.
+///
+/// | window tier | size | threshold |
+/// |---|---|---|
+/// | small | `<= 64_000` | 70% |
+/// | standard | `64_001..=200_000` | 80% |
+/// | large | `> 200_000` | 80% |
+pub(crate) fn threshold_percent_for_window(size: u64) -> u64 {
+    if size <= SMALL_CONTEXT_WINDOW_MAX {
+        SMALL_WINDOW_THRESHOLD_PERCENT
+    } else {
+        PROACTIVE_COMPACT_THRESHOLD_PERCENT
+    }
+}
 
 /// Minimum time between two proactive compact attempts on the same slot.
 pub(crate) const PROACTIVE_COMPACT_MIN_INTERVAL: Duration = Duration::from_secs(60);
@@ -57,6 +82,23 @@ impl ContextOccupancy {
     pub fn percent(&self) -> Option<u64> {
         let size = self.size?;
         Some(((self.used as u128) * 100 / (size as u128)) as u64)
+    }
+
+    /// Fill a missing window from the model catalog. A backend-reported
+    /// positive window is kept unchanged; an unknown model leaves it `None`.
+    pub fn with_model_fallback(mut self, model_ids: &[Option<&str>]) -> Self {
+        if self.size.is_none() {
+            self.size = model_ids
+                .iter()
+                .flatten()
+                .find_map(|model| aionui_common::catalog_context_window(model));
+        }
+        self
+    }
+
+    /// Tier-aware threshold for this reading's window.
+    pub fn threshold_percent(&self) -> Option<u64> {
+        self.size.map(threshold_percent_for_window)
     }
 }
 
@@ -110,7 +152,10 @@ impl ProactiveCompactGate {
         let Some(percent) = occupancy.percent() else {
             return ProactiveCompactDecision::Skip(ProactiveCompactSkip::UnknownWindow);
         };
-        if percent < PROACTIVE_COMPACT_THRESHOLD_PERCENT {
+        let threshold = occupancy
+            .threshold_percent()
+            .unwrap_or(PROACTIVE_COMPACT_THRESHOLD_PERCENT);
+        if percent < threshold {
             // Back below the threshold: the next crossing may compact again.
             self.armed = true;
             return ProactiveCompactDecision::Skip(ProactiveCompactSkip::BelowThreshold);
@@ -206,6 +251,51 @@ mod tests {
             gate.evaluate(reading(165_000, Some(200_000)), soon),
             ProactiveCompactDecision::Skip(ProactiveCompactSkip::CoolingDown)
         );
+    }
+
+    #[test]
+    fn tier_aware_thresholds() {
+        assert_eq!(threshold_percent_for_window(32_768), 70);
+        assert_eq!(threshold_percent_for_window(64_000), 70);
+        assert_eq!(threshold_percent_for_window(64_001), 80);
+        assert_eq!(threshold_percent_for_window(128_000), 80);
+        assert_eq!(threshold_percent_for_window(200_000), 80);
+        assert_eq!(threshold_percent_for_window(1_000_000), 80);
+    }
+
+    #[test]
+    fn small_window_compacts_at_seventy_percent() {
+        let mut gate = ProactiveCompactGate::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            gate.evaluate(reading(21_000, Some(32_768)), t0),
+            ProactiveCompactDecision::Skip(ProactiveCompactSkip::BelowThreshold)
+        );
+        assert_eq!(
+            gate.evaluate(reading(23_000, Some(32_768)), t0),
+            ProactiveCompactDecision::Compact { percent: 70 }
+        );
+    }
+
+    #[test]
+    fn model_catalog_fills_only_missing_windows() {
+        let missing = ContextOccupancy { used: 1, size: None };
+        assert_eq!(missing.with_model_fallback(&[Some("gpt-5.5")]).size, Some(1_050_000));
+        // Persisted model unknown → slot model is tried next.
+        assert_eq!(
+            missing
+                .with_model_fallback(&[Some("claude"), Some("deepseek-chat")])
+                .size,
+            Some(128_000)
+        );
+        // Backend-reported window wins over the catalog.
+        let reported = ContextOccupancy {
+            used: 1,
+            size: Some(150_000),
+        };
+        assert_eq!(reported.with_model_fallback(&[Some("gpt-5.5")]).size, Some(150_000));
+        // Unknown model stays unknown.
+        assert_eq!(missing.with_model_fallback(&[Some("my-local-llama"), None]).size, None);
     }
 
     #[test]

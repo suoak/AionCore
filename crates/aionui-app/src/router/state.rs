@@ -570,8 +570,11 @@ pub async fn build_module_states(
         .team
         .service
         .with_context_usage_port(Arc::new(AcpSessionContextUsage {
-            repo: Arc::new(aionui_db::SqliteAcpSessionRepository::new(
-                services.database.pool().clone(),
+            repo: Arc::new(super::aionrs_context_usage::AionrsAwareAcpSessionRepository::new(
+                Arc::new(aionui_db::SqliteAcpSessionRepository::new(
+                    services.database.pool().clone(),
+                )),
+                services.conversation_repo.clone(),
             )),
         }));
     // M8 E7-5: Leader eval comments on the linked work-item timeline.
@@ -1497,6 +1500,19 @@ impl aionui_team::ConversationContextUsagePort for AcpSessionContextUsage {
         Ok(state
             .and_then(|state| state.context_usage_json)
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()))
+    }
+
+    async fn load_current_model_id(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<String>, aionui_team::TeamError> {
+        let state = self
+            .repo
+            .load_runtime_state_for_user(user_id, conversation_id)
+            .await
+            .map_err(|error| aionui_team::TeamError::InvalidRequest(format!("model id read failed: {error}")))?;
+        Ok(state.and_then(|state| state.current_model_id))
     }
 }
 

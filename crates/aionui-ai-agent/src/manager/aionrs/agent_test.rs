@@ -709,12 +709,15 @@ async fn successful_turn_emits_incremental_usage_before_finish() {
     agent.runtime.reset_for_new_turn(ConversationStatus::Running);
 
     agent
-        .complete_successful_turn(TokenUsage {
-            input_tokens: 120,
-            output_tokens: 30,
-            cache_creation_tokens: 10,
-            cache_read_tokens: 80,
-        })
+        .complete_successful_turn(
+            TokenUsage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_creation_tokens: 10,
+                cache_read_tokens: 80,
+            },
+            "claude-sonnet-4-20250514",
+        )
         .await;
 
     let usage = rx.recv().await.unwrap();
@@ -724,6 +727,10 @@ async fn successful_turn_emits_incremental_usage_before_finish() {
     assert_eq!(payload["_meta"]["input_tokens"], 120);
     assert_eq!(payload["_meta"]["output_tokens"], 30);
     assert_eq!(payload["_meta"]["cached_read_tokens"], 80);
+    assert_eq!(
+        payload["size"], 200_000,
+        "aionrs reports the catalog window of its active model instead of size 0"
+    );
 
     let finish = rx.recv().await.unwrap();
     let AgentStreamEvent::Finish(data) = finish else {
@@ -735,12 +742,15 @@ async fn successful_turn_emits_incremental_usage_before_finish() {
 
     agent.runtime.reset_for_new_turn(ConversationStatus::Running);
     agent
-        .complete_successful_turn(TokenUsage {
-            input_tokens: 150,
-            output_tokens: 42,
-            cache_creation_tokens: 10,
-            cache_read_tokens: 100,
-        })
+        .complete_successful_turn(
+            TokenUsage {
+                input_tokens: 150,
+                output_tokens: 42,
+                cache_creation_tokens: 10,
+                cache_read_tokens: 100,
+            },
+            "claude-sonnet-4-20250514",
+        )
         .await;
 
     let AgentStreamEvent::AcpContextUsage(payload) = rx.recv().await.unwrap() else {
@@ -752,6 +762,32 @@ async fn successful_turn_emits_incremental_usage_before_finish() {
 }
 
 #[tokio::test]
+async fn usage_window_stays_zero_for_unknown_model() {
+    let mut config = make_test_config();
+    config.model = "my-local-llama".into();
+    let agent = AionrsAgentManager::new("conv-usage-unknown".into(), "/project".into(), config, None)
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe();
+    agent.runtime.reset_for_new_turn(ConversationStatus::Running);
+    agent
+        .complete_successful_turn(
+            TokenUsage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+            },
+            "my-local-llama",
+        )
+        .await;
+    let AgentStreamEvent::AcpContextUsage(payload) = rx.recv().await.unwrap() else {
+        panic!("Expected AcpContextUsage");
+    };
+    assert_eq!(payload["size"], 0, "unknown models never get an invented window");
+}
+
+#[tokio::test]
 async fn successful_turn_without_new_provider_usage_emits_only_finish() {
     let agent = AionrsAgentManager::new("conv-no-usage".into(), "/project".into(), make_test_config(), None)
         .await
@@ -759,7 +795,9 @@ async fn successful_turn_without_new_provider_usage_emits_only_finish() {
     let mut rx = agent.subscribe();
     agent.runtime.reset_for_new_turn(ConversationStatus::Running);
 
-    agent.complete_successful_turn(TokenUsage::default()).await;
+    agent
+        .complete_successful_turn(TokenUsage::default(), "claude-sonnet-4-20250514")
+        .await;
 
     let AgentStreamEvent::Finish(data) = rx.recv().await.unwrap() else {
         panic!("Expected Finish without a usage event");

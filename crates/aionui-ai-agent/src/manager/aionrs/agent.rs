@@ -499,7 +499,7 @@ impl AionrsAgentManager {
         Ok(())
     }
 
-    async fn complete_successful_turn(&self, cumulative_usage: TokenUsage) {
+    async fn complete_successful_turn(&self, cumulative_usage: TokenUsage, model: &str) {
         let turn_usage = {
             let mut previous = self.last_total_usage.lock().await;
             let delta = TokenUsage {
@@ -529,9 +529,13 @@ impl AionrsAgentManager {
             if turn_usage.cache_creation_tokens > 0 {
                 meta["cached_write_tokens"] = serde_json::json!(turn_usage.cache_creation_tokens);
             }
+            // aionrs reports no context window of its own (`size: 0` means
+            // "unknown"). Fill it from the built-in model catalog for the
+            // engine's active model; an unknown model keeps `size: 0`.
+            let size = aionui_common::catalog_context_window(model).unwrap_or(0);
             self.runtime.emit(AgentStreamEvent::AcpContextUsage(serde_json::json!({
                 "used": total_tokens,
-                "size": 0,
+                "size": size,
                 "_meta": meta,
             })));
         }
@@ -709,7 +713,8 @@ impl IAgentTask for AionrsAgentManager {
                     elapsed_ms,
                     "Aionrs engine.run() completed, emitting Finish"
                 );
-                self.complete_successful_turn(result.usage).await;
+                let model = engine.context_status().model;
+                self.complete_successful_turn(result.usage, &model).await;
                 Ok(())
             }
             Some(Err(e)) => {

@@ -1090,6 +1090,23 @@ impl StreamRelay {
                 }
             }
             AgentStreamEvent::AcpContextUsage(payload) => {
+                // aionrs has no `acp_session` row: keep its latest real context
+                // usage on the conversation row for the leader's proactive
+                // compaction check. Independent of the usage ledger.
+                if let Err(error) = crate::usage_ledger::persist_aionrs_context_usage(
+                    self.adapter.conversation_repo().as_ref(),
+                    &self.user_id,
+                    &self.conversation_id,
+                    payload,
+                )
+                .await
+                {
+                    warn!(
+                        conversation_id = %self.conversation_id,
+                        error = %error,
+                        "Failed to persist aionrs context usage"
+                    );
+                }
                 let Some(repo) = self.usage_event_repo.clone() else {
                     return;
                 };
