@@ -2,7 +2,8 @@
 //! planner-output parsing (Batch 1 PR-2A), wave execution state machine /
 //! bounded replanning (Batch 2 PR-4A), planner prompt builders / UI events,
 //! the async wave execution coordinator,
-//! and step execution prompts and outcome parsing.
+//! step execution prompts and outcome parsing, the multi-run manager,
+//! and the LLM text completion bridge.
 //!
 //! This module is pure and deterministic. It adds no migration, route or
 //! persistence; storing plans and runs in SQLite and exposing them over the
@@ -10,6 +11,7 @@
 
 pub mod coordinator;
 pub mod events;
+pub mod executor_bridge;
 pub mod manager;
 pub mod plan_schema;
 pub mod planner;
@@ -24,6 +26,11 @@ pub use coordinator::{
     StepExecutionOutcome,
 };
 pub use events::{OrchestrationEvent, diff_run_state_events};
+pub use executor_bridge::{
+    CompletionClientError, CompletionRequest, DEFAULT_PLAN_COMPLETION_TIMEOUT, DEFAULT_STEP_COMPLETION_TIMEOUT,
+    LlmOrchestrationPlanner, OrchestrationTextCompletionClient, PlannedOrchestration, PromptDrivenStepRunner,
+    ReplanProposalError,
+};
 pub use manager::{
     DEFAULT_MAX_ACTIVE_ORCHESTRATION_RUNS, MAX_ORCHESTRATION_ID_LEN, OrchestrationManagerError,
     OrchestrationRunManager, OrchestrationRunSummary,
@@ -54,6 +61,8 @@ pub use validate::{
 
 #[cfg(test)]
 mod coordinator_tests;
+#[cfg(test)]
+mod executor_bridge_tests;
 #[cfg(test)]
 mod manager_tests;
 #[cfg(test)]
