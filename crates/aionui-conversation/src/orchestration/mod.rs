@@ -1,23 +1,30 @@
 //! Natural-language orchestration: plan schema, validation, wave scheduling,
-//! planner-output parsing (Batch 1 PR-2A), and wave execution state machine /
-//! bounded replanning (Batch 2 PR-4A).
+//! planner-output parsing (Batch 1 PR-2A), wave execution state machine /
+//! bounded replanning (Batch 2 PR-4A), and planner prompt builders / UI events.
 //!
 //! This module is pure and deterministic. It adds no migration, route or
 //! persistence; storing plans and runs in SQLite and exposing them over the
 //! task API is wired separately.
 
+pub mod events;
 pub mod plan_schema;
 pub mod planner;
+pub mod prompt;
 pub mod replan;
 pub mod runtime;
 pub mod validate;
 
+pub use events::{OrchestrationEvent, diff_run_state_events};
 pub use plan_schema::{
     DEFAULT_ORCHESTRATION_PARALLEL, MAX_ORCHESTRATION_PARALLEL, MAX_ORCHESTRATION_STEPS, MAX_ORCHESTRATION_WAVES,
     OrchestrationGate, OrchestrationPlan, OrchestrationStep, OrchestrationStepKind, OrchestrationStepRisk,
     OrchestrationValidationError, OrchestrationWave, OrchestrationWorkspace,
 };
 pub use planner::{OrchestrationPlanParseError, build_fallback_single_step_plan, parse_orchestration_plan_json};
+pub use prompt::{
+    OrchestrationPromptContext, OrchestrationPromptMessages, OrchestrationReplanPromptContext, build_planning_messages,
+    build_replan_messages, sanitize_prompt_text,
+};
 pub use replan::{OrchestrationReplanResult, apply_bounded_replan};
 pub use runtime::{
     DEFAULT_MAX_REPLANS, OrchestrationRunState, OrchestrationRunStatus, OrchestrationRuntimeError,
@@ -28,6 +35,8 @@ pub use validate::{
     validate_and_schedule_plan,
 };
 
+#[cfg(test)]
+mod prompt_events_tests;
 #[cfg(test)]
 mod runtime_tests;
 #[cfg(test)]
