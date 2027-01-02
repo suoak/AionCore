@@ -347,6 +347,9 @@ pub(crate) async fn run_server(
     // it as "ready" without racing the /health poll against the startup clock.
     emit_ready_event();
     info!("startup: server ready, emitted AIONCORE_READY");
+    let mut startup_timeline = env.startup_timeline.clone();
+    startup_timeline.mark(crate::bootstrap::startup_phase::ROUTER);
+    startup_timeline.log_ready_summary();
 
     // Last-resort bound on the whole shutdown tail (AIONUI-16): armed when the
     // shutdown signal fires, disarmed once the tail below completes. See

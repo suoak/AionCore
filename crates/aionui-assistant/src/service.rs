@@ -17,10 +17,11 @@ use aionui_api_types::{
 };
 use aionui_common::{generate_prefixed_id, now_ms};
 use aionui_db::{
-    AssistantDefinitionRow, AssistantOverlayRow, AssistantRow, CreateAssistantParams, IAssistantDefinitionRepository,
-    IAssistantOverlayRepository, IAssistantOverrideRepository, IAssistantPreferenceRepository, IAssistantRepository,
-    IProviderRepository, SqlitePool, UpdateAssistantParams, UpsertAssistantDefinitionParams,
-    UpsertAssistantOverlayParams, UpsertAssistantPreferenceParams, resolve_agent_binding_for_user,
+    AssistantDefinitionRow, AssistantOverlayRow, AssistantRow, CreateAssistantParams, IAgentMetadataRepository,
+    IAssistantDefinitionRepository, IAssistantOverlayRepository, IAssistantOverrideRepository,
+    IAssistantPreferenceRepository, IAssistantRepository, IProviderRepository, SqlitePool, UpdateAssistantParams,
+    UpsertAssistantDefinitionParams, UpsertAssistantOverlayParams, UpsertAssistantPreferenceParams,
+    resolve_agent_binding_for_user,
 };
 use aionui_extension::{AssistantClassifier, AssistantRuleDispatcher, ExtensionError};
 use aionui_realtime::EventBroadcaster;
@@ -249,6 +250,14 @@ impl AssistantService {
 
     /// Materialize builtin assistants into `assistant_definitions`.
     pub async fn materialize_builtin_definitions(&self) -> Result<(), AssistantError> {
+        // Every builtin resolves its `agent_ref` against the same user catalog.
+        // Load that catalog once instead of re-listing `agent_metadata` for each
+        // builtin; resolution itself is unchanged. Nothing in this loop writes
+        // `agent_metadata`, so the snapshot stays valid for the whole pass.
+        let agent_rows = aionui_db::SqliteAgentMetadataRepository::new(self.pool.clone())
+            .list_all_for_user(DEFAULT_USER_ID)
+            .await
+            .map_err(|e| AssistantError::Internal(format!("resolve agent binding: {e}")))?;
         for builtin in self.builtin.all() {
             let recommended_prompts = serde_json::to_string(&builtin.prompts)
                 .map_err(|e| AssistantError::Internal(format!("encode builtin prompts: {e}")))?;
@@ -274,7 +283,7 @@ impl AssistantService {
                 .await
                 .map_err(|e| AssistantError::Internal(format!("get builtin definition: {e}")))?;
             let agent_id = self
-                .resolve_agent_id_for_agent_ref(DEFAULT_USER_ID, &builtin.agent_ref)
+                .resolve_agent_id_for_agent_ref_with_rows(DEFAULT_USER_ID, &builtin.agent_ref, Some(&agent_rows))
                 .await?;
             let default_model_mode = existing_definition
                 .as_ref()
@@ -1029,11 +1038,27 @@ impl AssistantService {
     }
 
     async fn resolve_agent_id_for_agent_ref(&self, user_id: &str, agent_ref: &str) -> Result<String, AssistantError> {
-        let trimmed = agent_ref.trim();
-        let Some(binding) = resolve_agent_binding_for_user(&self.pool, user_id, trimmed)
+        self.resolve_agent_id_for_agent_ref_with_rows(user_id, agent_ref, None)
             .await
-            .map_err(|e| AssistantError::Internal(format!("resolve agent binding: {e}")))?
-        else {
+    }
+
+    /// Same resolution as [`Self::resolve_agent_id_for_agent_ref`], but reuses
+    /// `rows` (the user's agent metadata, loaded once) when the caller resolves
+    /// many refs in a loop, instead of re-listing `agent_metadata` per ref.
+    async fn resolve_agent_id_for_agent_ref_with_rows(
+        &self,
+        user_id: &str,
+        agent_ref: &str,
+        rows: Option<&[aionui_db::AgentMetadataRow]>,
+    ) -> Result<String, AssistantError> {
+        let trimmed = agent_ref.trim();
+        let resolved = match rows {
+            Some(rows) => Ok(aionui_db::resolve_agent_binding_from_rows(rows, trimmed)),
+            None => resolve_agent_binding_for_user(&self.pool, user_id, trimmed)
+                .await
+                .map_err(|e| AssistantError::Internal(format!("resolve agent binding: {e}"))),
+        };
+        let Some(binding) = resolved? else {
             return Err(AssistantError::BadRequest(format!("Unknown agent_ref '{trimmed}'")));
         };
         Ok(binding.agent_id)

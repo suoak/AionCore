@@ -20,13 +20,19 @@ pub struct ServerEnvironment {
     /// Must be held alive for the process lifetime to flush log buffers.
     pub _log_guard: LogGuards,
     pub config: AppConfig,
+    /// Cold-start phase timing, summarized once the server is ready.
+    pub startup_timeline: crate::bootstrap::StartupTimeline,
 }
 
 /// Layer 1: Logging + config resolution.
 ///
 /// Cheap, synchronous, no IO beyond creating the log directory.
 /// All subcommands that need logging and config should call this first.
-pub fn init_environment(cli: &Cli, merged_path: &str) -> Result<ServerEnvironment, BootstrapError> {
+pub fn init_environment(
+    cli: &Cli,
+    merged_path: &str,
+    startup_timeline: crate::bootstrap::StartupTimeline,
+) -> Result<ServerEnvironment, BootstrapError> {
     // A custom --log-dir that cannot be created must not permanently brick
     // bootstrap (AIONUI-231): init_tracing falls back to the default dir.
     let default_log_dir = cli.data_dir.join("logs");
@@ -145,6 +151,7 @@ pub fn init_environment(cli: &Cli, merged_path: &str) -> Result<ServerEnvironmen
     Ok(ServerEnvironment {
         _log_guard: log_guard,
         config,
+        startup_timeline,
     })
 }
 

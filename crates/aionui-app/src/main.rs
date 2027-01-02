@@ -32,6 +32,7 @@ fn main() -> ExitCode {
 }
 
 fn run_main() -> Result<ExitCode, MainError> {
+    let process_started = std::time::Instant::now();
     let cli = Cli::parse();
 
     // mcp-* subcommands route into short-lived stdio helpers that live entirely
@@ -58,7 +59,7 @@ fn run_main() -> Result<ExitCode, MainError> {
         .enable_all()
         .build()
         .map_err(|error| runtime_init_error_for_command(&cli.command, error))?;
-    runtime.block_on(async_main(merged_path, cli))
+    runtime.block_on(async_main(merged_path, cli, process_started))
 }
 
 fn runtime_init_error_for_command(command: &Option<Command>, error: std::io::Error) -> MainError {
@@ -80,7 +81,7 @@ fn runtime_init_error_for_command(command: &Option<Command>, error: std::io::Err
     ))
 }
 
-async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError> {
+async fn async_main(merged_path: String, cli: Cli, process_started: std::time::Instant) -> Result<ExitCode, MainError> {
     // MCP stdio helpers must not touch the database, logging setup, or `AppServices`.
     match cli.command {
         Some(Command::Capabilities) => Ok(commands::run_capabilities()),
@@ -105,7 +106,10 @@ async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError
                 allow_non_loopback_bind: cli.allow_non_loopback_bind,
             })?;
 
-            let mut env = bootstrap::init_environment(&cli, &merged_path)?;
+            let mut startup_timeline = bootstrap::StartupTimeline::started_at(process_started);
+            startup_timeline.mark(bootstrap::startup_phase::PROCESS_SETUP);
+            let mut env = bootstrap::init_environment(&cli, &merged_path, startup_timeline)?;
+            env.startup_timeline.mark(bootstrap::startup_phase::ENVIRONMENT);
 
             // Acquire the data-dir process-level guard before binding a port or
             // touching the DB, so a second aioncore yields structurally rather
@@ -160,12 +164,15 @@ async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError
                 }
             };
 
+            env.startup_timeline.mark(bootstrap::startup_phase::INSTANCE_GUARD);
             let listener = commands::bind_http_listener(&mut env.config).await?;
+            env.startup_timeline.mark(bootstrap::startup_phase::BIND);
             if cli.headless {
                 // Stable machine-readable banner for SSH tunnel / smoke scripts.
                 println!("{}", bootstrap::headless_ready_line(&env.config.host, env.config.port));
             }
             let database = bootstrap::init_data_layer(&env.config).await?;
+            env.startup_timeline.mark(bootstrap::startup_phase::DATA_LAYER);
             let services = AppServices::from_config(database, &env.config).await.map_err(|error| {
                 bootstrap::BootstrapError::new(
                     bootstrap::BootstrapErrorCode::ServiceInitFailed,
@@ -174,6 +181,7 @@ async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError
                 )
                 .with_source(error)
             })?;
+            env.startup_timeline.mark(bootstrap::startup_phase::SERVICES);
             let parent_exit = parent_exit_signal(cli.parent_pid);
             Ok(commands::run_server(env, services, listener, parent_exit).await?)
         }

@@ -11,6 +11,7 @@ mod headless;
 mod instance_guard;
 mod parent_exit;
 mod shutdown_watchdog;
+mod startup_timing;
 mod tracing_init;
 mod work_dir;
 
@@ -20,3 +21,4 @@ pub(crate) use headless::{HeadlessBindRequest, headless_ready_line, validate_hea
 pub(crate) use instance_guard::wait_for_instance_guard;
 pub(crate) use parent_exit::{ParentExitSignal, parent_exit_signal};
 pub(crate) use shutdown_watchdog::ShutdownWatchdog;
+pub(crate) use startup_timing::{StartupTimeline, startup_phase};
