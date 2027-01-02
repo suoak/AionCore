@@ -502,11 +502,37 @@ impl ToolSurfaceEntry {
     }
 }
 
+/// Explicit runtime input/steering modes supported by a conversation's backend.
+/// Every flag matches the actual Core dispatch path:
+/// - `queue_while_running`: follow-up queued via `conversation_inputs` while a turn runs
+/// - `steer_while_running`: live mid-turn injection/steering (`Command::Steer` or `aionrs` inject)
+/// - `interrupt_then_send`: cancel active turn then send a new message
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationSteeringCapabilities {
+    pub queue_while_running: bool,
+    pub steer_while_running: bool,
+    pub interrupt_then_send: bool,
+}
+
+impl ConversationSteeringCapabilities {
+    pub const fn from_input_flags(followup: bool, steer: bool, inject: bool) -> Self {
+        Self {
+            queue_while_running: followup,
+            steer_while_running: steer || inject,
+            interrupt_then_send: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationCapabilities {
     pub followup: bool,
     pub steer: bool,
     pub inject: bool,
+    /// Batch 3 PR-7: explicit runtime input modes derived from real backend dispatch.
+    /// Absent only when deserializing legacy capability snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering: Option<ConversationSteeringCapabilities>,
     pub tool_enforcement: ToolEnforcementLevel,
     /// E2 (C-08/C-09): the tool surface the running agent ACTUALLY exposes,
     /// as reported by the agent itself. Absent until a live session reported it

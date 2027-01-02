@@ -16283,3 +16283,411 @@ async fn c8_issue_comment_posts_only_the_confirmed_text_once() {
     ));
     assert_eq!(port.posts.lock().unwrap().len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Batch 3 PR-7: task results summary & honest steering capability report.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn task_session_results_are_empty_when_no_records_exist_and_board_omits_badge() {
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let service = board_service(&db);
+
+    let created = service
+        .create_task_session(
+            "user_1",
+            CreateTaskSessionRequest {
+                title: "Empty task".into(),
+                project_id: None,
+                conversation_id: None,
+                mode: TaskSessionMode::Agent,
+                objective: "No runs yet".into(),
+                acceptance_criteria: vec![],
+                status: TaskSessionStatus::Ready,
+                agent_type: "codex".into(),
+                agent_session_id: None,
+                flow: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(created.results.is_none(), "create path stays lightweight");
+
+    let detail = service.get_task_session("user_1", &created.id).await.unwrap();
+    let results = detail.results.expect("detail path includes results summary");
+    assert!(results.is_empty());
+    assert!(results.changed_files.is_empty());
+    assert!(results.deliverables.is_empty());
+    assert!(results.verification.is_none());
+    assert!(results.delivery.is_none());
+    assert!(results.drafts.is_empty());
+    assert!(detail.steering_capabilities.is_none(), "no bound conversation");
+
+    let board_item = board_entry(&service, &created.id).await;
+    assert!(board_item.results.is_none(), "board omits results when empty");
+}
+
+fn pr7_sqlite_service(db: &aionui_db::Database) -> ConversationService {
+    let service = ConversationService::new(
+        std::env::temp_dir(),
+        Arc::new(MockBroadcaster::new()),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        Arc::new(MockTaskManager::new()),
+        Arc::new(aionui_db::SqliteConversationRepository::new(db.pool().clone())),
+        Arc::new(StubAgentMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+    service.with_task_session_repo(Arc::new(SqliteTaskSessionRepository::new(db.pool().clone())));
+    service.with_task_board_repo(Arc::new(aionui_db::SqliteTaskBoardRepository::new(db.pool().clone())));
+    service
+}
+
+#[tokio::test]
+async fn task_session_and_board_results_aggregate_real_persisted_records() {
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let service = pr7_sqlite_service(&db);
+    let task_repo = aionui_db::SqliteTaskSessionRepository::new(db.pool().clone());
+    let conv_repo = aionui_db::SqliteConversationRepository::new(db.pool().clone());
+
+    let conv_id = "conv_pr7_results".to_owned();
+    conv_repo
+        .create(&ConversationRow {
+            id: conv_id.clone(),
+            user_id: "user_1".into(),
+            name: "PR-7 Results".into(),
+            r#type: "aionrs".into(),
+            model: Some("{}".into()),
+            extra: "{}".into(),
+            source: Some("aionui".into()),
+            status: Some("pending".into()),
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: 1000,
+            updated_at: 1000,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+
+    let created = service
+        .create_task_session(
+            "user_1",
+            CreateTaskSessionRequest {
+                title: "Ship PR-7".into(),
+                project_id: None,
+                conversation_id: Some(conv_id.clone()),
+                mode: TaskSessionMode::Goal,
+                objective: "Aggregate persisted results".into(),
+                acceptance_criteria: vec![],
+                status: TaskSessionStatus::Ready,
+                agent_type: "aionrs".into(),
+                agent_session_id: None,
+                flow: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Mark as imported from GitHub Issue + persist delivery_json
+    sqlx::query(
+        "UPDATE task_sessions SET source = 'github', external_ref = 'github:suoak/AionCore#77', delivery_json = ? WHERE id = ?",
+    )
+    .bind(
+        json!({
+            "pull_request": { "url": "https://github.com/suoak/AionCore/pull/999", "number": 999 },
+            "adopt": { "status": "adopted", "strategy": "squash", "result_commit": "abcdef1234567890" },
+            "drafts": [{
+                "id": "draft_reply_1",
+                "kind": "reply_draft",
+                "title": "Status reply draft",
+                "body": "Work is complete and ready for review."
+            }]
+        })
+        .to_string(),
+    )
+    .bind(&created.id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Persist a completed execution run, then attach real file + diff evidence
+    let run_id = "run_pr7_1";
+    sqlx::query(
+        "INSERT INTO task_runs (id, task_session_id, conversation_id, run_kind, status, started_at, next_trace_sequence, attempt) VALUES (?, ?, ?, 'planning', 'completed', 2000, 1, 1)",
+    )
+    .bind(run_id)
+    .bind(&created.id)
+    .bind(&conv_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Submit a goal artifact with 2 acceptance criteria (1 passed, 1 pending -> partial)
+    let submitted = service
+        .submit_task_artifact(
+            "user_1",
+            &created.id,
+            SubmitTaskArtifactRequest {
+                kind: TaskArtifactKind::Goal,
+                content: "Goal specification".into(),
+                acceptance_criteria: vec!["Unit tests pass".into(), "Docs updated".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let criteria = service.list_acceptance_criteria("user_1", &created.id).await.unwrap();
+    sqlx::query("UPDATE task_acceptance_criteria SET status = 'passed', verified_at = 2050 WHERE id = ?")
+        .bind(&criteria[0].id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    task_repo
+        .create_evidence(&aionui_db::CreateTaskEvidenceParams {
+            user_id: "user_1",
+            task_session_id: &created.id,
+            run_id,
+            trace_event_id: None,
+            criterion_id: None,
+            kind: "file",
+            summary: "modified: crates/aionui-conversation/src/board/results.rs",
+            reference: Some("crates/aionui-conversation/src/board/results.rs"),
+            metadata: &json!({
+                "path": "crates/aionui-conversation/src/board/results.rs",
+                "change_type": "modified",
+                "added_lines": 42,
+                "deleted_lines": 5
+            })
+            .to_string(),
+            review_workspace: None,
+            created_at: 2001,
+        })
+        .await
+        .unwrap();
+    let diff_ev = task_repo
+        .create_evidence(&aionui_db::CreateTaskEvidenceParams {
+            user_id: "user_1",
+            task_session_id: &created.id,
+            run_id,
+            trace_event_id: None,
+            criterion_id: None,
+            kind: "diff",
+            summary: "Diff for crates/aionui-conversation/src/board/results.rs",
+            reference: Some("artifact://diff-1"),
+            metadata: &json!({
+                "path": "crates/aionui-conversation/src/board/results.rs",
+                "size": 512
+            })
+            .to_string(),
+            review_workspace: None,
+            created_at: 2002,
+        })
+        .await
+        .unwrap();
+
+    // Persist a real skill_suggest conversation artifact (allowed by conversation_artifacts CHECK constraint)
+    conv_repo
+        .upsert_artifact(
+            "user_1",
+            &ConversationArtifactRow {
+                id: "conv_art_1".into(),
+                conversation_id: conv_id.clone(),
+                cron_job_id: None,
+                kind: "skill_suggest".into(),
+                status: "active".into(),
+                payload: json!({
+                    "title": "Suggested release skill",
+                    "reference": "skills/release-check"
+                })
+                .to_string(),
+                created_at: 2100,
+                updated_at: 2100,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Verify detail response
+    let detail = service.get_task_session("user_1", &created.id).await.unwrap();
+    let results = detail.results.expect("detail results present");
+    assert_eq!(results.changed_files.len(), 1);
+    assert_eq!(
+        results.changed_files[0].path,
+        "crates/aionui-conversation/src/board/results.rs"
+    );
+    assert_eq!(results.changed_files[0].added_lines, Some(42));
+    assert_eq!(results.changed_files[0].deleted_lines, Some(5));
+    assert_eq!(
+        results.changed_files[0].diff_evidence_id.as_deref(),
+        Some(diff_ev.id.as_str())
+    );
+    assert!(
+        results.deliverables.iter().any(|d| d.id == submitted.artifact.id),
+        "persisted goal artifact appears in deliverables"
+    );
+    let verification = results.verification.expect("verification present");
+    assert_eq!(verification.status, aionui_api_types::TaskVerificationStatus::Partial);
+    assert_eq!(
+        (verification.passed, verification.pending, verification.total),
+        (1, 1, 2)
+    );
+    assert!(verification.last_verified_at.is_some());
+    assert_eq!(
+        results.delivery.as_ref().unwrap()["pull_request"]["url"],
+        "https://github.com/suoak/AionCore/pull/999"
+    );
+    assert!(
+        results
+            .drafts
+            .iter()
+            .any(|d| d.id == "draft_reply_1" && d.kind == "reply_draft"),
+        "persisted conversation draft appears"
+    );
+    assert!(
+        results.drafts.iter().any(|d| d.kind == "issue_comment"),
+        "GitHub Issue comment draft appears"
+    );
+
+    // Verify board badge matches detail summary
+    let board_item = board_entry(&service, &created.id).await;
+    let badge = board_item.results.expect("board badge present");
+    assert!(badge.has_results);
+    assert_eq!(badge.changed_files_count, 1);
+    assert!(badge.deliverables_count >= 1);
+    assert_eq!(
+        badge.verification_status,
+        Some(aionui_api_types::TaskVerificationStatus::Partial)
+    );
+    assert!(badge.has_delivery);
+    assert_eq!(badge.drafts_count, 2);
+}
+
+#[tokio::test]
+async fn conversation_and_task_steering_capabilities_match_real_backend_dispatch() {
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let service = pr7_sqlite_service(&db);
+    let conv_repo = aionui_db::SqliteConversationRepository::new(db.pool().clone());
+
+    // 1. aionrs supports mid-turn inject -> steer_while_running = true
+    conv_repo
+        .create(&ConversationRow {
+            id: "conv_steer_aionrs".into(),
+            user_id: "user_1".into(),
+            name: "Aionrs".into(),
+            r#type: "aionrs".into(),
+            model: Some("{}".into()),
+            extra: "{}".into(),
+            source: Some("aionui".into()),
+            status: Some("pending".into()),
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: 1000,
+            updated_at: 1000,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+    let aionrs_caps = service
+        .conversation_capabilities("user_1", "conv_steer_aionrs")
+        .await
+        .unwrap();
+    assert_eq!(
+        aionrs_caps.steering,
+        Some(aionui_api_types::ConversationSteeringCapabilities {
+            queue_while_running: true,
+            steer_while_running: true,
+            interrupt_then_send: true,
+        })
+    );
+
+    // 2. acp has no steer and no inject -> steer_while_running = false
+    conv_repo
+        .create(&ConversationRow {
+            id: "conv_steer_acp".into(),
+            user_id: "user_1".into(),
+            name: "ACP".into(),
+            r#type: "acp".into(),
+            model: Some("{}".into()),
+            extra: json!({"backend": "antigravity"}).to_string(),
+            source: Some("aionui".into()),
+            status: Some("pending".into()),
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: 1000,
+            updated_at: 1000,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+    let acp_caps = service
+        .conversation_capabilities("user_1", "conv_steer_acp")
+        .await
+        .unwrap();
+    assert_eq!(
+        acp_caps.steering,
+        Some(aionui_api_types::ConversationSteeringCapabilities {
+            queue_while_running: true,
+            steer_while_running: false,
+            interrupt_then_send: true,
+        })
+    );
+
+    // Task detail surfaces the exact same honest steering capabilities
+    let acp_task = service
+        .create_task_session(
+            "user_1",
+            CreateTaskSessionRequest {
+                title: "ACP task".into(),
+                project_id: None,
+                conversation_id: Some("conv_steer_acp".into()),
+                mode: TaskSessionMode::Agent,
+                objective: "Check steering caps".into(),
+                acceptance_criteria: vec![],
+                status: TaskSessionStatus::Ready,
+                agent_type: "acp".into(),
+                agent_session_id: None,
+                flow: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let detail = service.get_task_session("user_1", &acp_task.id).await.unwrap();
+    assert_eq!(detail.steering_capabilities, acp_caps.steering);
+
+    // 3. Legacy persisted capability snapshot (without steering field) backfills honestly
+    conv_repo
+        .upsert_capability_snapshot(&aionui_db::UpsertConversationCapabilitySnapshotParams {
+            conversation_id: "conv_steer_acp",
+            user_id: "user_1",
+            revision: 1,
+            capabilities_json: r#"{"followup":true,"steer":true,"inject":false,"tool_enforcement":"observe-only"}"#,
+            backend_identity: "codex",
+            negotiated_at: 1234,
+            updated_at: 1234,
+        })
+        .await
+        .unwrap();
+    let backfilled = service
+        .conversation_capabilities("user_1", "conv_steer_acp")
+        .await
+        .unwrap();
+    assert_eq!(
+        backfilled.steering,
+        Some(aionui_api_types::ConversationSteeringCapabilities {
+            queue_while_running: true,
+            steer_while_running: true,
+            interrupt_then_send: true,
+        })
+    );
+}

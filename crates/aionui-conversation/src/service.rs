@@ -172,6 +172,8 @@ fn task_session_response(row: TaskSessionRow) -> Result<TaskSessionResponse, Con
         updated_at: row.updated_at,
         retry_max_attempts: row.retry_max_attempts,
         retry_timeout_ms: row.retry_timeout_ms,
+        results: None,
+        steering_capabilities: None,
     })
 }
 
@@ -1315,7 +1317,14 @@ impl ConversationService {
             .get(user_id, id)
             .await?
             .ok_or_else(|| ConversationError::not_found_reason(format!("Task session '{id}' not found")))?;
-        self.task_session_response_with_runtime(user_id, row).await
+        let mut response = self.task_session_response_with_runtime(user_id, row).await?;
+        response.results = Some(self.task_results_summary(user_id, id).await?);
+        if let Some(conversation_id) = response.conversation_id.as_deref()
+            && let Ok(capabilities) = self.conversation_capabilities(user_id, conversation_id).await
+        {
+            response.steering_capabilities = capabilities.steering;
+        }
+        Ok(response)
     }
 
     pub async fn get_task_planning_isolation(

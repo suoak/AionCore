@@ -41,6 +41,7 @@ pub mod delivery;
 pub mod github_import;
 pub mod issue_flow;
 pub(crate) mod plan_first;
+pub mod results;
 pub mod start;
 
 use aionui_api_types::{
@@ -298,6 +299,7 @@ fn item_response(row: TaskBoardItemRow) -> Result<TaskBoardItemResponse, Convers
         plan_first: row.plan_first != 0,
         queued_at: row.queued_at,
         delivery,
+        results: None,
     })
 }
 
@@ -576,6 +578,7 @@ impl ConversationService {
             .collect();
         let mut items = rows.into_iter().map(item_response).collect::<Result<Vec<_>, _>>()?;
         self.decorate_latest_plans(user_id, &mut items).await;
+        self.decorate_board_results(user_id, &mut items).await;
         for mut item in items {
             if assigned_to_squad(&item)
                 && let Some(port) = self.board_squad_run_port()

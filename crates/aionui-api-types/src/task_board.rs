@@ -94,6 +94,7 @@ pub enum TaskLane {
 #[serde(rename_all = "snake_case")]
 pub enum TaskNeedsYouReason {
     PlanApproval,
+    DecisionGate,
     ToolPermission,
     Review,
     Failed,
@@ -187,6 +188,10 @@ pub struct TaskBoardItemResponse {
     /// "strategy": "squash", "result_commit": "…"}, "pull_request": {"url": "…"}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<serde_json::Value>,
+    /// Batch 3 PR-7: lightweight persisted results summary for board cards.
+    /// Omitted when the task has no persisted results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<crate::TaskBoardResultsSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
