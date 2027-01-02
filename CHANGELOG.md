@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.3](https://github.com/suoak/AionCore/compare/v0.6.2...v0.6.3) (2027-01-02)
+
+
+### Features
+
+* **conversation:** persist aionrs context usage for leader proactive compaction ([#343](https://github.com/suoak/AionCore/issues/343)) ([e5eb96b](https://github.com/suoak/AionCore/commit/e5eb96bb0cf7d20c3c91c75b5ccf580fa2b25cb5))
+* **orchestration:** add async wave execution coordinator ([#350](https://github.com/suoak/AionCore/issues/350)) ([d588cd8](https://github.com/suoak/AionCore/commit/d588cd846e79ad9e920d2d66267ed75e3200fb0f))
+* **orchestration:** add in-memory orchestration run manager ([#352](https://github.com/suoak/AionCore/issues/352)) ([1fd665a](https://github.com/suoak/AionCore/commit/1fd665a9f3275bb87e8d93ec5c41f5a610f474e4))
+* **orchestration:** add natural-language orchestration DAG planner core ([#346](https://github.com/suoak/AionCore/issues/346)) ([091ce0f](https://github.com/suoak/AionCore/commit/091ce0f28b0bcc9cdaba602e72ebb01f788ef710))
+* **orchestration:** add planner prompt builders and run-state event diff ([#349](https://github.com/suoak/AionCore/issues/349)) ([8d999bc](https://github.com/suoak/AionCore/commit/8d999bc15bac6ff97d0f333237636603ed3aa77e))
+* **orchestration:** add step execution prompts and outcome parsing ([#351](https://github.com/suoak/AionCore/issues/351)) ([07ea6aa](https://github.com/suoak/AionCore/commit/07ea6aa6e54b359c10b53be8d3aaf2fe60b9869f))
+* **orchestration:** add wave execution state machine and bounded replanning ([#347](https://github.com/suoak/AionCore/issues/347)) ([0eec4a4](https://github.com/suoak/AionCore/commit/0eec4a42186ec14945562242bfb347b8d332a960))
+* **team:** model-aware context window catalog and proactive compaction thresholds ([#341](https://github.com/suoak/AionCore/issues/341)) ([5306582](https://github.com/suoak/AionCore/commit/53065821bc497d36aa190a413d7646b9a529721d))
+
+
+### Performance Improvements
+
+* **startup:** precompute builtin skills fingerprint and batch agent binding resolution ([#348](https://github.com/suoak/AionCore/issues/348)) ([6c0a06a](https://github.com/suoak/AionCore/commit/6c0a06acc7550ebc344aaa8559806a06e0920154))
+
 ## [0.6.2](https://github.com/suoak/AionCore/compare/v0.6.1...v0.6.2) (2026-12-19)
 
 ### Behavior Changes
