@@ -189,6 +189,14 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/task-sessions/{id}/start", post(start_task))
         .route("/api/task-sessions/{id}/issue-comment/draft", get(issue_comment_draft))
         .route("/api/task-sessions/{id}/issue-comment", post(post_issue_comment))
+        .route(
+            "/api/task-sessions/{id}/reply-drafts",
+            get(list_reply_drafts).post(create_reply_draft),
+        )
+        .route(
+            "/api/task-sessions/{id}/reply-drafts/{draft_id}",
+            axum::routing::delete(delete_reply_draft),
+        )
         .route("/api/task-sessions/{id}/follow-up", post(follow_up_task))
         .route("/api/task-sessions/{id}/deliver", post(deliver_task))
         .route("/api/task-sessions/{id}/runs", get(list_task_runs))
@@ -628,6 +636,40 @@ async fn post_issue_comment(
 ) -> Result<Json<ApiResponse<aionui_api_types::TaskBoardItemResponse>>, ApiError> {
     Ok(Json(ApiResponse::ok(
         state.service.post_issue_comment(&user.id, &id, request).await?,
+    )))
+}
+
+/// Batch 4 PR-10: list copy-only reply drafts (never sent).
+async fn list_reply_drafts(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<aionui_api_types::CopyOnlyReplyDraftListResponse>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.list_reply_drafts(&user.id, &id).await?,
+    )))
+}
+
+/// Batch 4 PR-10: save a copy-only reply draft. Nothing is sent.
+async fn create_reply_draft(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<aionui_api_types::CreateCopyOnlyReplyDraftRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<aionui_api_types::CopyOnlyReplyDraft>>), ApiError> {
+    let Json(request) = body.map_err(ApiError::from)?;
+    let draft = state.service.create_reply_draft(&user.id, &id, request).await?;
+    Ok((StatusCode::CREATED, Json(ApiResponse::ok(draft))))
+}
+
+/// Batch 4 PR-10: discard a copy-only reply draft.
+async fn delete_reply_draft(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, draft_id)): Path<(String, String)>,
+) -> Result<Json<ApiResponse<aionui_api_types::CopyOnlyReplyDraft>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.delete_reply_draft(&user.id, &id, &draft_id).await?,
     )))
 }
 

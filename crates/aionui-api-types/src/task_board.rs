@@ -581,3 +581,117 @@ mod c8_tests {
         );
     }
 }
+
+/// External channel a copy-only reply draft is written for (Batch 4 PR-10).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyDraftChannel {
+    Email,
+    Slack,
+    Github,
+    #[default]
+    Other,
+}
+
+/// Requested tone of a copy-only reply draft (Batch 4 PR-10).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyDraftTone {
+    #[default]
+    Concise,
+    Formal,
+    Warm,
+    Direct,
+}
+
+/// A reply draft the user copies out by hand. Drafts are never sent by
+/// WorkMate: `copy_only` is always `true`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopyOnlyReplyDraft {
+    pub id: String,
+    /// Always `true`.
+    pub copy_only: bool,
+    pub channel: ReplyDraftChannel,
+    pub tone: ReplyDraftTone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_summary: Option<String>,
+    /// Where the tone came from, e.g. `user_history:comments=4,messages=2`.
+    /// `None` when the user has too few own samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_source: Option<String>,
+    /// `false` when there were too few samples (or the text is the user's own
+    /// edit): the body was not rewritten to the user's tone.
+    pub tone_matched: bool,
+    /// `未按语气改写` when `tone_matched` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_note: Option<String>,
+    /// The body is the user's own text and is never rewritten.
+    pub edited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_at: Option<i64>,
+    pub created_at: i64,
+}
+
+/// `POST /api/task-sessions/{id}/reply-drafts` (Batch 4 PR-10). Saves a
+/// copy-only draft; nothing is sent anywhere.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCopyOnlyReplyDraftRequest {
+    #[serde(default)]
+    pub channel: ReplyDraftChannel,
+    #[serde(default)]
+    pub tone: ReplyDraftTone,
+    #[serde(default)]
+    pub recipient: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub context_summary: Option<String>,
+    /// Must be `true` when given; `false` is rejected.
+    #[serde(default)]
+    pub copy_only: Option<bool>,
+    /// The body was written or edited by the user: keep it verbatim.
+    #[serde(default)]
+    pub edited: bool,
+}
+
+/// `GET /api/task-sessions/{id}/reply-drafts`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopyOnlyReplyDraftListResponse {
+    pub drafts: Vec<CopyOnlyReplyDraft>,
+}
+
+#[cfg(test)]
+mod reply_draft_tests {
+    use super::*;
+
+    #[test]
+    fn reply_draft_requests_are_strict_and_default_safely() {
+        let req: CreateCopyOnlyReplyDraftRequest =
+            serde_json::from_value(serde_json::json!({ "body": "Thanks" })).unwrap();
+        assert_eq!(req.channel, ReplyDraftChannel::Other);
+        assert_eq!(req.tone, ReplyDraftTone::Concise);
+        assert_eq!(req.copy_only, None);
+        assert!(!req.edited);
+        let full: CreateCopyOnlyReplyDraftRequest = serde_json::from_value(serde_json::json!({
+            "body": "Hi", "channel": "slack", "tone": "warm", "copy_only": true, "edited": true
+        }))
+        .unwrap();
+        assert_eq!(full.channel, ReplyDraftChannel::Slack);
+        assert_eq!(full.tone, ReplyDraftTone::Warm);
+        assert!(full.edited);
+        for bad in [
+            serde_json::json!({ "body": "x", "channel": "sms" }),
+            serde_json::json!({ "body": "x", "tone": "angry" }),
+            serde_json::json!({ "body": "x", "send": true }),
+        ] {
+            assert!(serde_json::from_value::<CreateCopyOnlyReplyDraftRequest>(bad).is_err());
+        }
+    }
+}
