@@ -73,14 +73,16 @@ pub enum PolicyKey {
     McpStrictOnly,
     BannedBackends,
     ForceSandbox,
+    ReleaseLock,
 }
 
 impl PolicyKey {
-    pub const ALL: [PolicyKey; 4] = [
+    pub const ALL: [PolicyKey; 5] = [
         PolicyKey::NoYolo,
         PolicyKey::McpStrictOnly,
         PolicyKey::BannedBackends,
         PolicyKey::ForceSandbox,
+        PolicyKey::ReleaseLock,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -89,6 +91,7 @@ impl PolicyKey {
             Self::McpStrictOnly => "mcp_strict_only",
             Self::BannedBackends => "banned_backends",
             Self::ForceSandbox => "force_sandbox",
+            Self::ReleaseLock => "release_lock",
         }
     }
 
@@ -97,8 +100,12 @@ impl PolicyKey {
     }
 }
 
-/// Effective policy switches. `Default` is "everything off".
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+/// Effective policy switches. `Default` has `release_lock` enabled and other switches off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicySet {
     /// Refuse full-auto (yolo) session modes everywhere.
     pub no_yolo: bool,
@@ -111,6 +118,22 @@ pub struct PolicySet {
     /// Refuse modes that disable the agent's sandbox, and batch runs that
     /// edit a workspace in place instead of a managed worktree.
     pub force_sandbox: bool,
+    /// Require explicit user approval before agent-initiated push, merge,
+    /// publish, deploy, PR create, or outbound messaging actions. Default ON.
+    #[serde(default = "default_true")]
+    pub release_lock: bool,
+}
+
+impl Default for PolicySet {
+    fn default() -> Self {
+        Self {
+            no_yolo: false,
+            mcp_strict_only: false,
+            banned_backends: Vec::new(),
+            force_sandbox: false,
+            release_lock: true,
+        }
+    }
 }
 
 impl PolicySet {
@@ -142,6 +165,7 @@ impl PolicySet {
             PolicyKey::NoYolo => self.no_yolo = value.as_bool().unwrap_or(false),
             PolicyKey::McpStrictOnly => self.mcp_strict_only = value.as_bool().unwrap_or(false),
             PolicyKey::ForceSandbox => self.force_sandbox = value.as_bool().unwrap_or(false),
+            PolicyKey::ReleaseLock => self.release_lock = value.as_bool().unwrap_or(true),
             PolicyKey::BannedBackends => {
                 self.banned_backends = value
                     .as_array()
@@ -157,6 +181,7 @@ impl PolicySet {
             PolicyKey::McpStrictOnly => json!(self.mcp_strict_only),
             PolicyKey::ForceSandbox => json!(self.force_sandbox),
             PolicyKey::BannedBackends => json!(self.banned_backends),
+            PolicyKey::ReleaseLock => json!(self.release_lock),
         }
     }
 
@@ -171,7 +196,7 @@ impl PolicySet {
 /// `banned_backends`.
 pub fn normalize_policy_value(key: PolicyKey, value: &Value) -> Result<Value, String> {
     match key {
-        PolicyKey::NoYolo | PolicyKey::McpStrictOnly | PolicyKey::ForceSandbox => value
+        PolicyKey::NoYolo | PolicyKey::McpStrictOnly | PolicyKey::ForceSandbox | PolicyKey::ReleaseLock => value
             .as_bool()
             .map(Value::Bool)
             .ok_or_else(|| format!("{} must be a boolean", key.as_str())),

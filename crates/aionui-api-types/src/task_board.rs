@@ -99,6 +99,7 @@ pub enum TaskNeedsYouReason {
     Failed,
     MergeConflict,
     Input,
+    ReleaseLock,
 }
 
 /// Where a task came from. Rows created before migration 082 have no stored
@@ -187,6 +188,8 @@ pub struct TaskBoardItemResponse {
     /// "strategy": "squash", "result_commit": "…"}, "pull_request": {"url": "…"}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_lock: Option<crate::ReleaseLockSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

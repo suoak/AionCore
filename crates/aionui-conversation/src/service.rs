@@ -910,6 +910,9 @@ pub struct ConversationService {
     pub(crate) delegation_repo: Arc<RwLock<Option<Arc<dyn aionui_db::IDelegationRepository>>>>,
     /// 3.0 C9: remote approve-to-execute.
     pub(crate) remote_approval: Arc<crate::remote_approval::RemoteApprovalSlots>,
+    /// Batch 1 PR-1: release lock event repository and one-shot grant gate.
+    pub(crate) release_lock_repo: Arc<RwLock<Option<Arc<dyn aionui_db::IReleaseLockRepository>>>>,
+    pub(crate) release_lock_gate: Arc<aionui_ai_agent::release_lock::ReleaseLockGate>,
     pub(crate) delegation_launch: Arc<RwLock<Option<Arc<dyn crate::delegation::DelegationLaunchPort>>>>,
     /// M8 E6-7: read-only GitHub Issue source (the app wires `gh`).
     pub(crate) github_issue_source: Arc<RwLock<Option<Arc<dyn crate::board::github_import::GithubIssueSource>>>>,
@@ -918,7 +921,7 @@ pub struct ConversationService {
     worktree_binding: Arc<RwLock<Option<Arc<dyn crate::worktree_binding::IWorktreeBinding>>>>,
     /// Roles and policy switches (M8 E12-3). `None` (tests, early boot)
     /// means no policy is enforced.
-    governance: Arc<RwLock<Option<Arc<aionui_db::GovernanceService>>>>,
+    pub(crate) governance: Arc<RwLock<Option<Arc<aionui_db::GovernanceService>>>>,
     input_queue_locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Cross-session delivery grants created by the user's `@@` picks.
     session_mention_grants: Arc<session_mentions::SessionMentionGrants>,
@@ -1091,6 +1094,8 @@ impl ConversationService {
             task_start_lock: Arc::new(tokio::sync::Mutex::new(())),
             delegation_repo: Arc::new(RwLock::new(None)),
             remote_approval: Arc::default(),
+            release_lock_repo: Arc::new(RwLock::new(None)),
+            release_lock_gate: Arc::new(aionui_ai_agent::release_lock::ReleaseLockGate::new()),
             delegation_launch: Arc::new(RwLock::new(None)),
             task_delivery: Arc::new(RwLock::new(None)),
             issue_comment: Arc::new(RwLock::new(None)),
@@ -5224,6 +5229,10 @@ impl ConversationService {
             response.fork_capability = capabilities.as_ref().and_then(fork_capability_view);
             response.prompt_capability = capabilities.as_ref().and_then(prompt_capability_view);
         }
+        response.release_lock = Some(
+            self.build_conversation_release_lock_summary(user_id, id, response.r#type, &response.extra)
+                .await,
+        );
         if project_backfilled {
             self.broadcast_list_changed(user_id, id, "updated", response.source.as_ref());
         }
@@ -9751,6 +9760,7 @@ mod tests {
             project_id: None,
             fork_capability: None,
             prompt_capability: None,
+            release_lock: None,
             created_at: 0,
             modified_at: 0,
             extra: json!({}),

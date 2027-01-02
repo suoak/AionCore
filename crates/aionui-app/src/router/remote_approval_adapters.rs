@@ -33,6 +33,9 @@ fn card_text(request: &ApprovalRequestResponse, task_title: &str) -> String {
     let what = match request.kind {
         ApprovalRequestKind::Plan => "Approve this plan? It runs as soon as you approve.".to_owned(),
         ApprovalRequestKind::Goal => "Approve this goal?".to_owned(),
+        ApprovalRequestKind::Release => {
+            "Approve this release-lock action once? Only this exact command digest will be unlocked.".to_owned()
+        }
         ApprovalRequestKind::Adopt => format!(
             "Adopt this change? It is merged into {} ({}) as soon as you approve.",
             request.target_branch.as_deref().unwrap_or("its branch"),
@@ -127,6 +130,9 @@ impl aionui_channel::remote_approval::ChannelApprovalPort for ChannelApprovalAda
                     ApprovalRequestKind::Adopt => "Approved and adopted.".to_owned(),
                     ApprovalRequestKind::Plan => "Approved — the plan is running.".to_owned(),
                     ApprovalRequestKind::Goal => "Approved.".to_owned(),
+                    ApprovalRequestKind::Release => {
+                        "Approved once (release lock unlocked for this exact command).".to_owned()
+                    }
                 },
             }),
             Err(error) => Err(format!("Not accepted: {error}")),
@@ -146,6 +152,7 @@ mod tests {
             kind: ApprovalRequestKind::Adopt,
             status: aionui_api_types::ApprovalRequestStatus::Pending,
             digest: "abcdef0123456789".repeat(4),
+            subject_digest: None,
             approval_id: None,
             artifact_id: None,
             fanout_group_id: Some("g1".into()),

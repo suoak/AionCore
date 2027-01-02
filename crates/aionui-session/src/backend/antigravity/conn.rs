@@ -1076,6 +1076,14 @@ impl SessionBackend for AntigravitySessionBackend {
             );
             return PermissionDecision::Approved;
         }
+        self.request_external_permission_forced(tool_name, input).await
+    }
+
+    async fn request_external_permission_forced(
+        &self,
+        tool_name: String,
+        input: serde_json::Value,
+    ) -> PermissionDecision {
         let request_id = format!("agy-perm-{}", self.permission_seq.fetch_add(1, Ordering::SeqCst) + 1);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(

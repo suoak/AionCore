@@ -19,6 +19,7 @@ pub(crate) mod message_cursor;
 mod message_persistence;
 mod model_visible;
 pub mod orchestration;
+pub mod release_lock;
 pub mod remote_approval;
 pub mod response_middleware;
 pub mod routes;

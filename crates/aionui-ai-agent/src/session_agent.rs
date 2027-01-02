@@ -745,6 +745,16 @@ impl SessionAgentTask {
         self.backend.request_external_permission(tool_name, input).await
     }
 
+    /// Raise an interactive permission prompt that ignores full-auto mode
+    /// (used when the release lock intercepts a push/publish/outbound tool call).
+    pub async fn request_external_permission_forced(
+        &self,
+        tool_name: String,
+        input: serde_json::Value,
+    ) -> aionui_session::PermissionDecision {
+        self.backend.request_external_permission_forced(tool_name, input).await
+    }
+
     pub fn get_confirmations(&self) -> Vec<aionui_common::Confirmation> {
         self.backend
             .pending_permission_requests()

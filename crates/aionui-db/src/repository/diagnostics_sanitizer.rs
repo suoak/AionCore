@@ -63,7 +63,7 @@ fn sanitize_sensitive_value(value: &Value) -> Value {
     }
 }
 
-fn sanitize_credential_text(text: &str) -> String {
+pub fn sanitize_credential_text(text: &str) -> String {
     let mut ranges = Vec::new();
     collect_assignment_ranges(text, &mut ranges);
     collect_bearer_ranges(text, &mut ranges);

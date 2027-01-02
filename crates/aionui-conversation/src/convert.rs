@@ -88,6 +88,7 @@ pub fn row_to_response_with_extra(
         // stays a pure mapper with no repo access.
         fork_capability: None,
         prompt_capability: None,
+        release_lock: None,
         created_at: row.created_at,
         modified_at: row.updated_at,
         extra,
