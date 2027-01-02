@@ -16,7 +16,7 @@ use crate::repository::task_board::{
 
 const BOARD_COLUMNS: &str = "id, user_id, title, project_id, conversation_id, mode, status, board_status, \
      assignee_kind, assignee_id, priority, labels, board_rank, external_ref, created_at, updated_at, \
-     source, assistant_id, plan_first, queued_at, delivery_json";
+     source, assistant_id, plan_first, queued_at, delivery_json, repo_path, prompt_json";
 
 const FLOW_COLUMNS: &str = "assistant_id, prompt_json, repo_path, base_ref, plan_first, source, source_ref, \
      fanout_group_id, delivery_json, queued_at";

@@ -43,6 +43,8 @@ pub struct TaskLaunchSpec {
     /// Plan-first only: plan in the conversation the task is already bound
     /// to (created from a conversation, or a retry) instead of a new one.
     pub existing_conversation_id: Option<String>,
+    /// Worktree mode requested at creation (`eager` when absent).
+    pub worktree_mode: aionui_api_types::TaskWorktreeMode,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -167,6 +169,7 @@ impl ConversationService {
             base_ref: flow.base_ref.clone(),
             plan_first,
             existing_conversation_id: if plan_first { task.conversation_id.clone() } else { None },
+            worktree_mode: crate::task_flow::stored_worktree_mode(flow.prompt_json.as_deref()),
         };
         let row = self.launch_task(user_id, &spec, row).await?;
         respond(TaskStartState::Started, row)

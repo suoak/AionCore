@@ -187,6 +187,13 @@ pub struct TaskBoardItemResponse {
     /// "strategy": "squash", "result_commit": "…"}, "pull_request": {"url": "…"}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<serde_json::Value>,
+    /// Absolute repo / project folder stored with the task (task flow).
+    /// Omitted when the task has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+    /// Stored worktree timing (`eager` when none was requested).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_mode: Option<crate::TaskWorktreeMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -427,6 +434,30 @@ mod tests {
         assert!(value.get("needs_you_reason").is_none());
         assert!(value.get("latest_plan").is_none());
         assert!(value.get("plan_first").is_none());
+        assert!(item.repo_path.is_none());
+        assert!(item.worktree_mode.is_none());
+        assert!(value.get("repo_path").is_none());
+        assert!(value.get("worktree_mode").is_none());
+    }
+
+    #[test]
+    fn board_item_worktree_fields_round_trip_and_stay_optional() {
+        let mut item: TaskBoardItemResponse = serde_json::from_value(serde_json::json!({
+            "id": "t", "title": "T", "project_id": null, "conversation_id": null, "mode": "agent",
+            "status": "draft", "board_status": "todo", "assignee": null, "priority": 0, "labels": [],
+            "board_rank": null, "external_ref": null, "created_at": 1, "updated_at": 1,
+            "repo_path": "/repo/app", "worktree_mode": "on_demand"
+        }))
+        .unwrap();
+        assert_eq!(item.repo_path.as_deref(), Some("/repo/app"));
+        assert_eq!(item.worktree_mode, Some(crate::TaskWorktreeMode::OnDemand));
+        let value = serde_json::to_value(&item).unwrap();
+        assert_eq!(value["repo_path"], "/repo/app");
+        assert_eq!(value["worktree_mode"], "on_demand");
+        item.worktree_mode = Some(crate::TaskWorktreeMode::Eager);
+        assert_eq!(serde_json::to_value(&item).unwrap()["worktree_mode"], "eager");
+        item.worktree_mode = Some(crate::TaskWorktreeMode::None);
+        assert_eq!(serde_json::to_value(&item).unwrap()["worktree_mode"], "none");
     }
 
     #[test]

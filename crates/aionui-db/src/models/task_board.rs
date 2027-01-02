@@ -44,6 +44,15 @@ pub struct TaskBoardItemRow {
     pub queued_at: Option<TimestampMs>,
     /// Adopt / PR outcome (JSON object), see migration 082.
     pub delivery_json: Option<String>,
+    /// 3.0 task flow (migration 082): absolute repo / project folder.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// 3.0 task flow (migration 082): composer state; holds the reserved
+    /// `__worktree_mode` key when a non-default mode was requested.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub prompt_json: Option<String>,
 }
 
 /// `task_sessions.source` values (migration 082).
