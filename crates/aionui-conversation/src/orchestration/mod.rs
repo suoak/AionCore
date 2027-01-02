@@ -10,6 +10,7 @@
 
 pub mod coordinator;
 pub mod events;
+pub mod manager;
 pub mod plan_schema;
 pub mod planner;
 pub mod prompt;
@@ -23,6 +24,10 @@ pub use coordinator::{
     StepExecutionOutcome,
 };
 pub use events::{OrchestrationEvent, diff_run_state_events};
+pub use manager::{
+    DEFAULT_MAX_ACTIVE_ORCHESTRATION_RUNS, MAX_ORCHESTRATION_ID_LEN, OrchestrationManagerError,
+    OrchestrationRunManager, OrchestrationRunSummary,
+};
 pub use plan_schema::{
     DEFAULT_ORCHESTRATION_PARALLEL, MAX_ORCHESTRATION_PARALLEL, MAX_ORCHESTRATION_STEPS, MAX_ORCHESTRATION_WAVES,
     OrchestrationGate, OrchestrationPlan, OrchestrationStep, OrchestrationStepKind, OrchestrationStepRisk,
@@ -49,6 +54,8 @@ pub use validate::{
 
 #[cfg(test)]
 mod coordinator_tests;
+#[cfg(test)]
+mod manager_tests;
 #[cfg(test)]
 mod prompt_events_tests;
 #[cfg(test)]
