@@ -1,7 +1,8 @@
 //! Natural-language orchestration: plan schema, validation, wave scheduling,
 //! planner-output parsing (Batch 1 PR-2A), wave execution state machine /
 //! bounded replanning (Batch 2 PR-4A), planner prompt builders / UI events,
-//! and the async wave execution coordinator.
+//! the async wave execution coordinator,
+//! and step execution prompts and outcome parsing.
 //!
 //! This module is pure and deterministic. It adds no migration, route or
 //! persistence; storing plans and runs in SQLite and exposing them over the
@@ -14,6 +15,7 @@ pub mod planner;
 pub mod prompt;
 pub mod replan;
 pub mod runtime;
+pub mod step_execution;
 pub mod validate;
 
 pub use coordinator::{
@@ -36,6 +38,10 @@ pub use runtime::{
     DEFAULT_MAX_REPLANS, OrchestrationRunState, OrchestrationRunStatus, OrchestrationRuntimeError,
     OrchestrationStepRuntime, OrchestrationStepStatus,
 };
+pub use step_execution::{
+    MAX_DEPENDENCY_OUTPUT_CHARS, MAX_STEP_EXECUTION_OUTPUT_CHARS, build_step_execution_messages,
+    parse_step_execution_outcome,
+};
 pub use validate::{
     RawOrchestrationGate, RawOrchestrationPlan, RawOrchestrationStep, detect_high_risk_actions, schedule_waves,
     validate_and_schedule_plan,
@@ -47,5 +53,7 @@ mod coordinator_tests;
 mod prompt_events_tests;
 #[cfg(test)]
 mod runtime_tests;
+#[cfg(test)]
+mod step_execution_tests;
 #[cfg(test)]
 mod tests;
